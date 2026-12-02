@@ -500,3 +500,38 @@ Real payout: forbidden
 D3b previous-hash detection: deferred (not implemented, no schema change)
 Production: forbidden
 ```
+
+## Product Flow E2E (end-to-end parent journey)
+
+Committed, runnable E2E proving the full parent journey works against the live DEV API —
+parent finds a **verified** teacher (VS7) → books (VS1) → pays in mock mode (VS2) →
+session completes (VS3) → verified review + moderation (VS4/VS6) → payout (VS5) →
+dispute resolved with full refund → refund lifecycle to SUCCEEDED (VS9/VS8):
+
+```text
+tests/e2e_product_flow.py
+```
+
+```bash
+PG_BIN=<pg bin dir> PATH=<venv>:<pg bin dir>:$PATH python tests/e2e_product_flow.py
+# PRODUCT_FLOW_E2E=PASS — 61/61 checks
+```
+
+Findings (see `EduTrust_Product_Flow_E2E_Report_v1.0.md`):
+
+- Payout is **report-gated** by design: a completed session is `NO_SESSION_REPORT`
+  ineligible until the teacher creates the session report.
+- **Open item (owner decision):** after a fully SUCCEEDED refund the booking stays
+  `BOOKED` and its slot stays `BOOKED` — no approved payment-REFUNDED → booking
+  transition exists (R4/D2 financial-gate territory). Recorded, not changed.
+- Fills the missing runnable E2E for the VS4–VS7 paths (those slices had E2E reports
+  but no committed `tests/e2e_*.py` scripts).
+
+Strict boundaries (unchanged):
+
+```text
+Real payment: forbidden
+Real refund: forbidden
+Real payout: forbidden
+Production: forbidden
+```
