@@ -9,6 +9,9 @@ export default function ParentDashboardShell() {
   const [studentId, setStudentId] = useState('')
   const [teacherSubjectId, setTeacherSubjectId] = useState('')
   const [slotId, setSlotId] = useState('')
+  const [searchResults, setSearchResults] = useState<any[]>([])
+  const [teacherChoice, setTeacherChoice] = useState<{ name: string; status: string } | null>(null)
+  const VERIFIED_STATUSES = ['IDENTITY_VERIFIED', 'QUALIFICATION_REVIEWED']
   const [bookingId, setBookingId] = useState('')
   const [paymentId, setPaymentId] = useState('')
   const [sessionId, setSessionId] = useState('')
@@ -41,9 +44,15 @@ export default function ParentDashboardShell() {
   }
   async function searchTeachers() {
     const res: any = await apiGet('/api/v1/teachers/search?mode=ONLINE', token)
-    const first = res.data?.[0]
-    if (first) { setTeacherSubjectId(first.teacher_subject_id); setSlotId(first.slot_id); addLog(`Found teacher ${first.public_name}`) }
-    else addLog('No teacher with available ONLINE slot found')
+    const rows: any[] = res.data || []
+    setSearchResults(rows)
+    // Prefer a verified teacher (VS7 verification_status is exposed on every search row).
+    const pick = rows.find(r => VERIFIED_STATUSES.includes(r.verification_status)) || rows[0]
+    if (pick) {
+      setTeacherSubjectId(pick.teacher_subject_id); setSlotId(pick.slot_id)
+      setTeacherChoice({ name: pick.public_name, status: pick.verification_status })
+      addLog(`Found teacher ${pick.public_name} (${pick.verification_status})`)
+    } else addLog('No teacher with available ONLINE slot found')
   }
   async function holdBooking() {
     const res: any = await apiPost('/api/v1/bookings/hold', { student_id: studentId, teacher_subject_id: teacherSubjectId, availability_slot_id: slotId }, token, `hold-${crypto.randomUUID()}`)
@@ -129,7 +138,10 @@ export default function ParentDashboardShell() {
     <section className="grid">
       <div className="card"><h2>1. Login</h2><input value={email} onChange={e=>setEmail(e.target.value)} style={{width:'100%',padding:8}}/><br/><br/><button className="primary" onClick={registerLogin}>Register/Login</button></div>
       <div className="card"><h2>2. Student</h2><button className="primary" onClick={createStudent} disabled={!token}>Create student</button><p className="muted">{studentId || 'No student yet'}</p></div>
-      <div className="card"><h2>3. Search</h2><button className="primary" onClick={searchTeachers} disabled={!token}>Search teachers</button><p className="muted">slot {slotId || '-'}</p></div>
+      <div className="card"><h2>3. Search</h2><button className="primary" onClick={searchTeachers} disabled={!token}>Search teachers</button>
+        <p className="muted">{teacherChoice ? `Selected: ${teacherChoice.name} — ${teacherChoice.status}` : (slotId ? `slot ${slotId}` : 'No teacher selected')}</p>
+        <ul>{searchResults.map(r => <li key={r.teacher_id} className="muted">{r.public_name} — {r.verification_status}{VERIFIED_STATUSES.includes(r.verification_status) ? ' ✓' : ''} — {r.price_amount} {r.currency}</li>)}</ul>
+      </div>
       <div className="card"><h2>4. Booking</h2><button className="primary" onClick={holdBooking} disabled={!studentId || !slotId}>Hold slot</button> <button onClick={initiatePayment} disabled={!bookingId}>Initiate payment</button> <button onClick={mockPaymentSuccess} disabled={!paymentId}>Mock success</button> <button onClick={mockPaymentFailure} disabled={!paymentId}>Mock fail</button> <button onClick={listBookings} disabled={!token}>History</button> <button onClick={viewSession} disabled={!sessionId}>Session</button> <button onClick={viewReport} disabled={!sessionId}>Report</button> <button onClick={viewRefundStatus} disabled={!paymentId}>Refund status</button><p className="muted">{refundState || 'No refund activity yet'}</p></div>
     </section>
     <section className="card"><span className="badge success">VS4 — Verified Review + Dispute</span><h2>VS4 · Review &amp; Dispute</h2>
