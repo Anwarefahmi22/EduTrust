@@ -848,6 +848,134 @@ def run_trust_metrics_job(user_id: str, roles: list[str], request_id: str | None
                          metadata={"entity": "jobs_trust_metrics", "request_id": request_id})
     return {"teachers_updated": updated}
 
+
+def run_payout_eligibility_job(user_id: str, roles: list[str], request_id: str | None = None) -> dict:
+    """POST /internal/jobs/payout-eligibility (R15 job 6 of 8 — Planning §11
+    'Payout eligibility job | Identify eligible payouts | Include refund
+    exposure and disputes').
+
+    Recorded decisions (2026-08 session instruction — most sensible defaults):
+    - Manual OPS/ADMIN trigger, same convention as jobs 1/2/5 (no scheduler in
+      DEV; recurring execution is R21). Audited (ADMIN_ACTION
+      RUN_PAYOUT_ELIGIBILITY_JOB + ADMIN_ACCESS jobs_payout_eligibility).
+    - IDENTIFY ONLY: the job creates ELIGIBLE payout drafts (payouts
+      PENDING->ELIGIBLE per SM 12.3 'authority: PayoutService' — this job is
+      the PayoutService path) with payout_items + a DRAFT TEACHER_PAYOUT
+      ledger + PAYOUT_ELIGIBLE event, exactly the creation half of the
+      existing manual create_and_process_payout flow. It does NOT move a
+      payout to PROCESSING/PAID — mock provider execution stays a manual
+      OPS/ADMIN act (SM 12.3/12.5; the DRAFT ledger is only ever POSTED on a
+      successful PAID).
+    - Eligibility reuses the exact SM §12.2 + Addendum 10.5 rules already
+      enforced by _payout_ineligibility_reasons (COMPLETED session, session
+      report, CONFIRMED payment, no OPEN/UNDER_REVIEW dispute on session or
+      booking — the 'disputes' part of the job spec —, no FULL refund on the
+      booking) plus net>0 where the net comes from _calculate_session_net
+      (gross - platform commission - PARTIAL refund exposure from
+      APPROVED/PROVIDER_PENDING/SUCCEEDED — the 'refund exposure' part of the
+      job spec, per Planning §10.5). The DB trigger
+      validate_payout_item_eligibility remains the final guard on every item
+      insert.
+    - Idempotent: a session already referenced by a payout_item is never
+      eligible again (payouts have no cancel path in the current schema, so
+      items are permanent); a repeated run creates zero payouts unless new
+      sessions became eligible (e.g. a dispute was resolved).
+    - One payout draft per teacher per run (all of that teacher's currently
+      eligible sessions), deterministic lock order (teacher_id, session_id).
+    """
+    actor_role = "ADMIN" if "ADMIN" in roles else "OPS"
+    summary = {"payouts_created": 0, "payouts": [], "sessions_identified": 0, "skipped": {}}
+    with tx():
+        candidates = fetchall(
+            """
+            SELECT s.id::text AS session_id, s.teacher_id::text AS teacher_id, s.booking_id::text,
+                   b.platform_commission_bps
+            FROM edutrust.sessions s
+            JOIN edutrust.bookings b ON b.id = s.booking_id
+            WHERE s.status = 'COMPLETED'
+              AND NOT EXISTS (SELECT 1 FROM edutrust.payout_items pi WHERE pi.session_id = s.id)
+              AND EXISTS (SELECT 1 FROM edutrust.session_reports sr WHERE sr.session_id = s.id)
+              AND EXISTS (SELECT 1 FROM edutrust.payments p WHERE p.booking_id = s.booking_id AND p.status = 'CONFIRMED')
+              AND NOT EXISTS (SELECT 1 FROM edutrust.refunds rf WHERE rf.booking_id = s.booking_id AND rf.refund_type = 'FULL')
+              AND NOT EXISTS (
+                    SELECT 1 FROM edutrust.disputes d
+                    WHERE d.status IN ('OPEN','UNDER_REVIEW')
+                      AND (d.session_id = s.id OR d.booking_id = s.booking_id)
+              )
+            ORDER BY s.teacher_id, s.id
+            """
+        )
+        by_teacher: dict[str, list[dict]] = {}
+        for cand in candidates:
+            row = _payout_session_row_for_update(cand["session_id"])  # FOR UPDATE + state re-check
+            if row["teacher_id"] != cand["teacher_id"] or row["status"] != "COMPLETED":
+                continue
+            # Concurrent-run safety: if another run (or the manual flow)
+            # claimed this session between our scan and our lock, skip it
+            # cleanly instead of tripping the payout_items.session_id UNIQUE.
+            if fetchone("SELECT 1 AS one FROM edutrust.payout_items WHERE session_id=%s", [row["session_id"]]):
+                continue
+            reasons, payment = _payout_ineligibility_reasons(row)  # service-level re-evaluation
+            if reasons:
+                reason = reasons[0]["reason"]
+                summary["skipped"][reason] = summary["skipped"].get(reason, 0) + 1
+                continue
+            net = _calculate_session_net(row, payment["amount"])
+            if net <= 0:
+                summary["skipped"]["NET_PAYABLE_ZERO"] = summary["skipped"].get("NET_PAYABLE_ZERO", 0) + 1
+                continue
+            by_teacher.setdefault(cand["teacher_id"], []).append((row, net))
+        for teacher_id, items in by_teacher.items():
+            total = sum(net for _, net in items)
+            payout = fetchone(
+                """
+                INSERT INTO edutrust.payouts (teacher_id, amount, currency, status)
+                VALUES (%s, %s, 'DZD', 'PENDING')
+                RETURNING id::text, teacher_id::text, amount::text, currency, status::text
+                """,
+                [teacher_id, total],
+            )
+            for row, net in items:
+                execute(
+                    "INSERT INTO edutrust.payout_items (payout_id, teacher_id, session_id, amount, currency) VALUES (%s, %s, %s, %s, 'DZD')",
+                    [payout["id"], teacher_id, row["session_id"], net],
+                )
+            # PENDING -> ELIGIBLE (SM 12.3: authority PayoutService/OPS admin process).
+            execute("UPDATE edutrust.payouts SET status='ELIGIBLE', eligible_at=now(), updated_at=now() WHERE id=%s", [payout["id"]])
+            ledger_tx = fetchone(
+                """
+                INSERT INTO edutrust.ledger_transactions (transaction_type, status, payout_id, reference)
+                VALUES ('TEACHER_PAYOUT', 'DRAFT', %s, %s)
+                RETURNING id::text
+                """,
+                [payout["id"], f"payout:{payout['id']}"],
+            )
+            execute(
+                """
+                INSERT INTO edutrust.ledger_entries (ledger_transaction_id, account_type, direction, amount, memo)
+                VALUES (%s, 'TEACHER_PAYABLE', 'DEBIT', %s, %s),
+                       (%s, 'TEACHER_CASH', 'CREDIT', %s, %s)
+                """,
+                [ledger_tx["id"], total, f"payout {payout['id']} (job)", ledger_tx["id"], total, f"payout {payout['id']} (job)"],
+            )
+            write_event(
+                "PAYOUT_ELIGIBLE", "payout", payout["id"],
+                actor_user_id=user_id, actor_role=actor_role, request_id=request_id,
+                metadata={"session_ids": [row["session_id"] for row, _ in items],
+                          "item_count": len(items), "total": str(total), "job": True},
+            )
+            summary["payouts_created"] += 1
+            summary["sessions_identified"] += len(items)
+            summary["payouts"].append({"payout_id": payout["id"], "teacher_id": teacher_id, "amount": str(total), "item_count": len(items)})
+    write_event("ADMIN_ACTION", "payout", None, actor_user_id=user_id, actor_role=actor_role,
+                request_id=request_id,
+                metadata={"action": "RUN_PAYOUT_ELIGIBILITY_JOB", "job": True,
+                          "payouts_created": summary["payouts_created"],
+                          "sessions_identified": summary["sessions_identified"]})
+    write_security_event("ADMIN_ACCESS", user_id=user_id, severity=2,
+                         metadata={"entity": "jobs_payout_eligibility", "request_id": request_id})
+    return summary
+
 # ---- Vertical Slice 2 payment lifecycle services (DEV mock only) ----
 
 def _serialize_row(row: dict) -> dict:

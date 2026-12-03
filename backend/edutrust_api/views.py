@@ -313,6 +313,19 @@ def internal_jobs_recalc_trust_metrics(request):
     return Response({"data": result, "request_id": getattr(request, "request_id", None)})
 
 
+# R15 job 6 of 8 — Planning §11 'Payout eligibility job | Identify eligible
+# payouts | Include refund exposure and disputes' (SM §12.2/12.3).
+# Manual DEV trigger (no scheduler in DEV — recurring execution is R21).
+# Identification only: creates ELIGIBLE drafts; mock provider execution
+# remains a manual OPS/ADMIN act. Idempotent; audited like the other jobs.
+@api_view(["POST"])
+@require_roles("OPS", "ADMIN")
+def internal_jobs_payout_eligibility(request):
+    from .services import run_payout_eligibility_job
+    result = run_payout_eligibility_job(request.user.id, request.user.roles, request_id=getattr(request, "request_id", None))
+    return Response({"data": result, "request_id": getattr(request, "request_id", None)})
+
+
 # ---- R10 (VS10 plan candidate) User status admin — Architecture API 21.6 ----
 # POST /admin/users/:id/suspend | reactivate — ADMIN only. Suspended users are
 # rejected by JWTAuthentication on every authenticated request (immediate

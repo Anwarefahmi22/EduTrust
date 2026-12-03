@@ -293,6 +293,14 @@ export default function AdminDashboardShell() {
       addLog(`Trust-metrics job: ${d.teachers_updated ?? 0} teacher(s) recalculated — access audited`)
     } catch (e: any) { setJobResult(`Trust-metrics job rejected: ${e.message}`); addLog(`Trust-metrics job rejected: ${e.message}`) }
   }
+  async function runPayoutEligibilityJob() {
+    try {
+      const res: any = await apiPost('/api/v1/internal/jobs/payout-eligibility', {}, token)
+      const d = res.data || {}
+      setJobResult(`Payout eligibility: ${d.payouts_created ?? 0} ELIGIBLE draft payout(s) created covering ${d.sessions_identified ?? 0} session(s)${Object.keys(d.skipped || {}).length ? `, ${JSON.stringify(d.skipped)} skipped` : ''}`)
+      addLog(`Payout-eligibility job: ${d.payouts_created ?? 0} draft(s) / ${d.sessions_identified ?? 0} session(s) — access audited`)
+    } catch (e: any) { setJobResult(`Payout-eligibility job rejected: ${e.message}`); addLog(`Payout-eligibility job rejected: ${e.message}`) }
+  }
 
   return <>
     <section className="card"><span className="badge warning">Admin / OPS shell</span><h1>Admin Dashboard</h1><p className="muted">Admin users are seeded/created outside public registration. Sensitive access is logged.</p></section>
@@ -500,6 +508,9 @@ export default function AdminDashboardShell() {
       <br/><br/>
       <p><b>Trust metrics (R16)</b> — recalculate <code>teacher_trust_metrics</code> for every teacher from sessions / reviews / bookings / disputes (the only path allowed to write the derived table — DB trigger guard). Pure recalculation: idempotent, and it always mirrors the source tables.</p>
       <button onClick={runTrustMetricsJob} disabled={!token}>Recalculate trust metrics</button>
+      <br/><br/>
+      <p><b>Payout eligibility</b> — identify payout-eligible sessions (completed + report + confirmed payment + no open dispute + no full refund), compute net (refund exposure + commission included per Planning §10.5) and create ELIGIBLE payout drafts with a DRAFT ledger. Identification only — mock provider execution stays a manual act (<code>POST /admin/payouts/process</code>).</p>
+      <button onClick={runPayoutEligibilityJob} disabled={!token}>Identify eligible payouts</button>
       {jobResult && <p className="muted">{jobResult}</p>}
     </section>
     {payDetail && <section className="card"><span className="badge info">Redacted drilldown — access audited</span><h2>Payment detail {payDetailFor}</h2>

@@ -46,6 +46,7 @@ urlpatterns = [
     path("internal/jobs/expire-held-bookings", views.internal_jobs_expire_held_bookings),
     path("internal/jobs/payment-timeout", views.internal_jobs_payment_timeout),
     path("internal/jobs/recalc-trust-metrics", views.internal_jobs_recalc_trust_metrics),
+    path("internal/jobs/payout-eligibility", views.internal_jobs_payout_eligibility),
     path("sessions/<uuid:session_id>", views.sessions_detail),
     path("sessions/<uuid:session_id>/start", views.sessions_start),
     path("sessions/<uuid:session_id>/complete", views.sessions_complete),
