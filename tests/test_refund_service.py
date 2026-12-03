@@ -471,10 +471,14 @@ def test_mock_success_full_refund():
     with connection.cursor() as cur:
         cur.execute("SELECT refunded_at IS NOT NULL FROM edutrust.payments WHERE id=%s", [payment_id])
         assert cur.fetchone()[0] is True
-    # booking/session facts untouched (Addendum overlay rule)
+    # Owner decision (2026-08) + Addendum 5.4: full SUCCEEDED refund on an unfulfilled
+    # booking flow (session SCHEDULED) transitions booking -> REFUNDED; the session
+    # itself remains factual (SCHEDULED, never reverted).
     with connection.cursor() as cur:
-        cur.execute("SELECT b.status::text FROM edutrust.bookings b JOIN edutrust.payments p ON p.booking_id=b.id WHERE p.id=%s", [payment_id])
-        assert cur.fetchone()[0] == "BOOKED"
+        cur.execute("SELECT b.status::text, s.status::text FROM edutrust.bookings b JOIN edutrust.payments p ON p.booking_id=b.id LEFT JOIN edutrust.sessions s ON s.booking_id=b.id WHERE p.id=%s", [payment_id])
+        b_status, s_status = cur.fetchone()
+        assert b_status == "REFUNDED"
+        assert s_status == "SCHEDULED"
 
 
 def test_mock_success_partial_then_remainder_full():

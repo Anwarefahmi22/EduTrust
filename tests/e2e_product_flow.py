@@ -410,11 +410,38 @@ def main() -> int:
               event_count("REFUND_SUCCEEDED", refund_id) == 1 and event_count("PAYMENT_REFUNDED", payment_b) == 1)
         booking_b_status = psql(f"SELECT status FROM edutrust.bookings WHERE id='{booking_b}'")
         slot_b_status = psql(f"SELECT status FROM edutrust.availability_slots WHERE id='{slot_b}'")
-        # Documented open item (NOT a failure): the approved state machines define no
-        # payment-REFUNDED -> booking transition, so the refunded booking/slot state is
-        # unchanged by design of VS8. Flagged for owner decision (R4/D2 territory).
-        print(f"  [INFO] post-refund booking B status = {booking_b_status}; slot B status = {slot_b_status} "
-              f"(no approved booking transition on refund — open item, see report)", flush=True)
+        # Owner decision (2026-08) + Addendum 5.4: a fully SUCCEEDED refund closes an
+        # UNFULFILLED booking (session SCHEDULED here) -> booking REFUNDED, slot
+        # released by the existing trg_bookings_sync_slot_status trigger.
+        check("P7", "full refund released booking B + slot B (unfulfilled flow; Addendum 5.4)",
+              booking_b_status == "REFUNDED" and slot_b_status == "AVAILABLE",
+              f"booking={booking_b_status} slot={slot_b_status}")
+        check("P7", "session B remains factual (SCHEDULED — never reverted, SM 14.5)",
+              psql(f"SELECT status FROM edutrust.sessions WHERE id='{session_b}'") == "SCHEDULED")
+
+        # ---------------- P7b: partial refund does NOT transition the booking ----------------
+        print("== P7b_PARTIAL_REFUND_NO_BOOKING_TRANSITION ==", flush=True)
+        booking_c, payment_c, session_c = book_and_pay(ptok, student_id, ts2, slot_c)
+        st, payload = api("POST", f"/api/v1/payments/{payment_c}/refund", ops_tok,
+                          body={"amount": "500.00", "currency": "DZD",
+                                "reason": "Partial goodwill refund (DEV E2E)"},
+                          idem=f"pf-part-ref-{uuid.uuid4()}")
+        check("P7b", "OPS partial refund created -> REQUESTED (PARTIAL type)",
+              st == 201 and payload["data"]["refund"]["status"] == "REQUESTED"
+              and payload["data"]["refund"]["refund_type"] == "PARTIAL", f"{st} {payload}")
+        refund_c_id = payload["data"]["refund"]["refund_id"]
+        st, payload = api("POST", f"/api/v1/admin/refunds/{refund_c_id}/approve", ops_tok,
+                          body={"approved_amount": "500.00", "teacher_adjustment_amount": "0.00",
+                                "platform_adjustment_amount": "500.00"},
+                          idem=f"pf-part-appr-{uuid.uuid4()}")
+        check("P7b", "partial refund approved -> PROVIDER_PENDING", st == 200 and payload["data"]["refund"]["status"] == "PROVIDER_PENDING", f"{st} {payload}")
+        st, payload = api("POST", f"/api/v1/admin/refunds/{refund_c_id}/mock/succeed", ops_tok, body={})
+        check("P7b", "mock success -> refund SUCCEEDED, payment PARTIALLY_REFUNDED",
+              st == 200 and payload["data"]["refund_status"] == "SUCCEEDED"
+              and payload["data"]["payment_status"] == "PARTIALLY_REFUNDED", f"{st} {payload}")
+        check("P7b", "partial refund does NOT transition the booking (stays BOOKED) and slot stays BOOKED (Addendum 5.3)",
+              psql(f"SELECT status FROM edutrust.bookings WHERE id='{booking_c}'") == "BOOKED"
+              and psql(f"SELECT status FROM edutrust.availability_slots WHERE id='{slot_c}'") == "BOOKED")
 
         # ---------------- P8: ledger + financial sanity ----------------
         print("== P8_LEDGER_AND_SANITY ==", flush=True)

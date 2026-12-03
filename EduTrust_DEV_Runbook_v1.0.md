@@ -107,8 +107,8 @@ Screens: `/parent` (parent journey dashboard), `/teacher` (teacher dashboard),
 ## 6. Verification matrix (all green at `22cfe88`)
 
 ```bash
-./scripts/run_backend_tests.sh                 # 287 passed (0 failed, 0 skipped)
-python tests/e2e_product_flow.py               # 61/61  — full parent journey
+./scripts/run_backend_tests.sh                 # 295 passed (0 failed, 0 skipped)
+python tests/e2e_product_flow.py               # 67/67  — full parent journey
 python tests/e2e_refund_lifecycle.py           # VS8 refund lifecycle
 python tests/e2e_dispute_resolution.py         # VS9 dispute resolution
 python tests/e2e_auth_completion.py            # VS10/R6 auth completion
@@ -119,14 +119,24 @@ cd frontend && npm run build                   # 7/7 routes
 
 (Each E2E spins up its own isolated temporary PostgreSQL cluster — no shared state.)
 
-## 7. Open items (owner decisions — NOT implemented)
+## 7. Owner-decided behavior: refund → booking transition (implemented 2026-08)
 
-- **Booking/slot state after a SUCCEEDED full refund:** the booking stays `BOOKED` and
-  its slot stays `BOOKED` (no approved payment-`REFUNDED` → booking transition exists).
-  Schema trigger `trg_bookings_sync_slot_status` already releases the slot if a booking
-  ever reaches `REFUNDED`; no app path sets it. R4/D2 financial-gate territory.
+A FULL refund that fully SUCCEEDs transitions the booking to `REFUNDED` and releases
+its slot (existing `trg_bookings_sync_slot_status` trigger) **when the session has not
+factually occurred** (unfulfilled flow: booking `BOOKED`, session `SCHEDULED`/
+`NO_SHOW_*`). A partial refund never transitions the booking. A post-session full
+refund (session `STARTED`/`COMPLETED`) keeps the booking `COMPLETED` — the approved
+Addendum v1.1 §5.5 forbids `COMPLETED → REFUNDED` when the session factually occurred.
+See `EduTrust_Refund_Booking_Transition_Implementation_Report_v1.0.md`.
+
+## 8. Open items (owner decisions — NOT implemented)
+
 - **R4 booking cancellation:** NOT_READY — owner blockers D1 (deadline policy),
-  D2 (refund trigger), D3 (teacher policy), D10 (error-convention conflict).
+  D3 (teacher policy), D10 (error-convention conflict) remain open (D2 "refund
+  trigger" was resolved by the decision above).
 - **Parent-initiated refund requests:** refunds are created by OPS/ADMIN only (VS8);
   the parent path is dispute → admin resolution. A direct parent request endpoint is
   not approved.
+- **Slot re-usability after a post-session full refund:** the booking (and slot) keep
+  their factual `COMPLETED`/`BOOKED` state per Addendum §5.5; releasing the slot in
+  that case would be a new owner decision.

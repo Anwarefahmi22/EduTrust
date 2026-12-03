@@ -2259,6 +2259,50 @@ def _refund_payment_status_after_success(payment_id: str) -> str:
     return "REFUNDED" if _refund_cumulative_succeeded(payment_id) >= payment_amount else "PARTIALLY_REFUNDED"
 
 
+def _apply_full_refund_booking_transition(booking_id: str, new_payment_status: str, refund_id: str,
+                                          user_id: str, actor_role: str, request_id: str | None = None) -> bool:
+    """Owner-approved booking transition on full-refund success (owner decision, 2026-08).
+
+    Per State Machines v1.1 Addendum section 5.4: booking.status = REFUNDED is used
+    only when a full financial reversal closes an UNFULFILLED booking flow, and
+    section 5.5 forbids COMPLETED -> REFUNDED when the session factually occurred.
+    Rules applied:
+    - full success (payment -> REFUNDED) + booking BOOKED + session not factually
+      occurred (status not STARTED/COMPLETED) -> booking REFUNDED; the existing
+      trg_bookings_sync_slot_status trigger releases the slot (no manual slot write);
+    - session factually occurred (STARTED/COMPLETED) -> no transition (booking keeps
+      its factual state; payment/refund states carry the financial reversal);
+    - partial success (payment -> PARTIALLY_REFUNDED) -> never transition
+      (Addendum section 5.3: booking keeps BOOKED/COMPLETED);
+    - any other booking state (HELD/PAYMENT_PENDING/EXPIRED/CANCELLED/REFUNDED) ->
+      no transition (slot already released or no refundable payment can exist).
+    Idempotent by state guard: a replay can never re-transition.
+    Returns True when the booking transitioned to REFUNDED.
+    """
+    if new_payment_status != "REFUNDED":
+        return False
+    row = fetchone(
+        "SELECT id::text, status::text FROM edutrust.bookings WHERE id=%s FOR UPDATE",
+        [booking_id],
+    )
+    if not row or row["status"] != "BOOKED":
+        return False
+    # A booking has at most one session (created at payment confirmation).
+    session_row = fetchone(
+        "SELECT status::text AS session_status FROM edutrust.sessions WHERE booking_id=%s",
+        [booking_id],
+    )
+    session_status = session_row["session_status"] if session_row else None
+    if session_status in ("STARTED", "COMPLETED"):
+        return False
+    execute("UPDATE edutrust.bookings SET status='REFUNDED', updated_at=now() WHERE id=%s", [row["id"]])
+    write_event("ADMIN_ACTION", "booking", row["id"], actor_user_id=user_id, actor_role=actor_role,
+                request_id=request_id,
+                metadata={"action": "BOOKING_REFUNDED_ON_FULL_REFUND", "refund_id": refund_id,
+                          "session_status": session_status})
+    return True
+
+
 def _refund_prior_payment_status(refund: dict) -> str:
     import json
     meta = refund.get("metadata")
@@ -2608,6 +2652,12 @@ def process_mock_refund_result(user_id: str, roles: list[str], refund_id: str, o
                         request_id=request_id, metadata={"refund_id": refund_id, "dev_mock": True})
             write_event("ADMIN_ACTION", "refund", refund_id, actor_user_id=user_id, actor_role=actor_role,
                         request_id=request_id, metadata={"action": "REFUND_MOCK_SUCCEEDED", "provider_event_id": provider_event_id})
+            # Owner decision + Addendum 5.4/5.5: a fully SUCCEEDED refund closes an
+            # unfulfilled booking (booking REFUNDED; slot released by the existing
+            # trg_bookings_sync_slot_status trigger). Factually-occurred sessions and
+            # partial refunds are not touched.
+            _apply_full_refund_booking_transition(payment["booking_id"], new_payment_status, refund_id,
+                                                  user_id, actor_role, request_id=request_id)
             refund_status, payment_status = "SUCCEEDED", new_payment_status
         else:
             prior = _refund_prior_payment_status(refund)
@@ -2709,6 +2759,10 @@ def reconcile_refund(user_id: str, roles: list[str], refund_id: str, data: dict,
             payment_event = "PAYMENT_REFUNDED" if new_payment_status == "REFUNDED" else "PAYMENT_PARTIALLY_REFUNDED"
             write_event(payment_event, "payment", payment["id"], actor_user_id=user_id, actor_role=actor_role,
                         request_id=request_id, metadata={"refund_id": refund_id})
+            # Owner decision + Addendum 5.4/5.5: same booking transition as the mock
+            # provider path so manual reconciliation and provider success behave alike.
+            _apply_full_refund_booking_transition(payment["booking_id"], new_payment_status, refund_id,
+                                                  user_id, actor_role, request_id=request_id)
             payment_status = new_payment_status
         else:
             prior = _refund_prior_payment_status(refund)

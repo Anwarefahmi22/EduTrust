@@ -4,7 +4,7 @@
 API (continuous development milestone toward a working product): parent finds a **verified**
 teacher → books → pays in mock mode → session completes → review and dispute paths work,
 with payout and refund included.
-**Status:** PASS — 61/61 checks
+**Status:** PASS — 67/67 checks
 **Script:** `tests/e2e_product_flow.py` (standalone, established E2E pattern)
 
 ---
@@ -80,6 +80,13 @@ P7_DISPUTE_RESOLUTION_AND_REFUND (PASS)      [VS4/VS9/VS8]
   refund approve (allocation actor-supplied) -> PROVIDER_PENDING, payment REFUND_PENDING
   mock refund success -> refund SUCCEEDED, payment REFUNDED
   terminal DB states verified; REFUND_SUCCEEDED + PAYMENT_REFUNDED events written
+  full refund released booking B (REFUNDED) + slot B (AVAILABLE) — owner decision
+  (unfulfilled flow, Addendum 5.4); session B remains factual SCHEDULED
+
+P7b_PARTIAL_REFUND_NO_BOOKING_TRANSITION (PASS)
+  third booking (control teacher, 1800.00) paid in mock mode
+  OPS partial refund 500.00 -> REQUESTED (PARTIAL) -> approve -> provider success
+  payment PARTIALLY_REFUNDED; booking stays BOOKED, slot stays BOOKED (Addendum 5.3)
 
 P8_LEDGER_AND_SANITY (PASS)
   entire ledger balanced (total debit = total credit)
@@ -97,15 +104,15 @@ P8_LEDGER_AND_SANITY (PASS)
    report (`POST /sessions/:id/report`). The product flow therefore includes the report step
    (P4) before payout (P6). No code change — behavior matches the approved VS3/VS5
    eligibility rules.
-2. **OPEN ITEM (owner decision required — not fixed, reported per governance):** after a
-   fully **SUCCEEDED** refund, the refunded booking stays `BOOKED` and its slot stays
-   `BOOKED`. The approved state machines define no payment-`REFUNDED` → booking transition
-   (the schema trigger `trg_bookings_sync_slot_status` already handles a `REFUNDED` booking
-   by releasing the slot — but no app code path ever sets the booking `REFUNDED`). This is
-   the R4/D2 "refund trigger" financial-gate territory: whether a full refund should move
-   the booking (and release the slot), when (full vs partial, before vs after session), and
-   which actor/authority owns the transition are UNKNOWNs that require owner approval. The
-   E2E records the observed states as an INFO line and does not fail on them.
+2. **RESOLVED by owner decision (2026-08):** a fully **SUCCEEDED** full refund now
+   transitions the booking to `REFUNDED` and releases its slot via the existing
+   `trg_bookings_sync_slot_status` trigger (unfulfilled flow — session not
+   `STARTED`/`COMPLETED`); a partial refund does NOT transition the booking. For
+   post-session full refunds the approved Addendum v1.1 §5.4/§5.5 distinguishes: the
+   booking keeps its factual `COMPLETED` state (forbidden `COMPLETED → REFUNDED` when the
+   session factually occurred). See
+   `EduTrust_Refund_Booking_Transition_Implementation_Report_v1.0.md`. The E2E now asserts
+   the new behavior (P7) and the partial-refund non-transition (P7b).
 3. **Missing per-slice E2E scripts for VS4–VS7 (pre-existing gap).** VS4/VS5/VS6/VS7 have
    E2E *reports* but no committed `tests/e2e_*.py` scripts (VS8/VS9/VS10/R7-A/R7-B do).
    The new `tests/e2e_product_flow.py` now provides a committed, runnable E2E that exercises
