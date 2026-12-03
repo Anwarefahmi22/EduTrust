@@ -45,6 +45,9 @@ export default function AdminDashboardShell() {
   const [payDetailFor, setPayDetailFor] = useState('')
   const [payDetailError, setPayDetailError] = useState('')
   const [notifyResult, setNotifyResult] = useState('')
+  const [suspUid, setSuspUid] = useState('')
+  const [suspReason, setSuspReason] = useState('')
+  const [suspResult, setSuspResult] = useState('')
   const [dResolution, setDResolution] = useState('')
   const [dAction, setDAction] = useState('')
   const [dRefundAmount, setDRefundAmount] = useState('')
@@ -246,6 +249,22 @@ export default function AdminDashboardShell() {
     } catch (e: any) { setNotifyResult(`Worker rejected: ${e.message}`); addLog(`Notification worker rejected: ${e.message}`) }
   }
 
+  // R10 user suspension (ADMIN only). Suspended users are rejected on every
+  // authenticated request immediately (existing sessions included); login is
+  // blocked until reactivation. Find a user's id from /admin/events (audit
+  // trail) or the admin bookings/disputes reads.
+  async function userStatusAction(action: 'suspend' | 'reactivate') {
+    const uid = suspUid.trim()
+    if (!/^[0-9a-f-]{36}$/i.test(uid)) { setSuspResult('Enter a valid user id (UUID)'); return }
+    const body: any = suspReason.trim() ? { reason: suspReason.trim() } : {}
+    try {
+      const res: any = await apiPost(`/api/v1/admin/users/${uid}/${action}`, body, token)
+      const d = res.data || {}
+      setSuspResult(`${action} → ${d.user?.status || 'unknown'}${d.changed ? '' : ' (no change)'}`)
+      addLog(`User ${action}: ${uid.slice(0, 8)}… → ${d.user?.status}${d.changed ? '' : ' (no change)'} — access audited`)
+    } catch (e: any) { setSuspResult(`${action} rejected: ${e.message}`); addLog(`User ${action} rejected: ${e.message}`) }
+  }
+
   return <>
     <section className="card"><span className="badge warning">Admin / OPS shell</span><h1>Admin Dashboard</h1><p className="muted">Admin users are seeded/created outside public registration. Sensitive access is logged.</p></section>
     <section className="grid"><div className="card"><h2>Login</h2><input value={email} onChange={e=>setEmail(e.target.value)} style={{width:'100%',padding:8}}/><br/><br/><button className="primary" onClick={loginOnly}>Login existing admin</button></div><div className="card"><h2>Audit</h2><button className="primary" onClick={securityEvents} disabled={!token}>Read security events</button> <button onClick={events} disabled={!token}>Event ledger</button> <button onClick={sessions} disabled={!token}>Sessions</button><p className="muted">This access will be logged.</p></div></section>
@@ -432,6 +451,15 @@ export default function AdminDashboardShell() {
       <button className="primary" onClick={triggerNotificationWorker} disabled={!token}>Send pending notifications</button>
       {notifyResult && <p className="muted">{notifyResult}</p>}
       <p className="muted">Run is audited (ADMIN_ACTION + ADMIN_ACCESS). No external SMS/email/push in non-production (OPS-POL-009: in-app only).</p>
+    </section>
+    <section className="card"><span className="badge warning">R10 — User suspension (ADMIN)</span><h2>User status</h2>
+      <p className="muted">Suspend/reactivate a user (Architecture 21.6). Suspension takes effect immediately — the user is rejected on every authenticated request (existing sessions included) and cannot log in until reactivated. Sessions are not revoked, so reactivation restores access without re-login. Find a user id from the event ledger (<code>/admin/events</code>) or the admin bookings/disputes reads. Audited (ADMIN_ACTION + ADMIN_ACCESS).</p>
+      <input placeholder="user id (UUID)" value={suspUid} onChange={e=>setSuspUid(e.target.value)} style={{width:'100%',padding:8}}/>
+      <input placeholder="reason (optional, recorded in the audit trail)" value={suspReason} onChange={e=>setSuspReason(e.target.value)} style={{width:'100%',padding:8,marginTop:8}}/>
+      <br/><br/>
+      <button onClick={()=>userStatusAction('suspend')} disabled={!token}>Suspend</button>{' '}
+      <button onClick={()=>userStatusAction('reactivate')} disabled={!token}>Reactivate</button>
+      {suspResult && <p className="muted">{suspResult}</p>}
     </section>
     {payDetail && <section className="card"><span className="badge info">Redacted drilldown — access audited</span><h2>Payment detail {payDetailFor}</h2>
       {(() => { const pm = payDetail.payment; const bk = payDetail.booking

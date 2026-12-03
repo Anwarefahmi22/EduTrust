@@ -1437,6 +1437,68 @@ def send_pending_notifications(user_id: str, roles: list[str], request_id: str |
         "failed_ids": failed_ids,
     }
 
+# ---- R10 (VS10 plan candidate) User status admin — API Architecture 21.6 ----
+#
+#   POST /admin/users/:id/suspend     ADMIN — Suspend user
+#   POST /admin/users/:id/reactivate  ADMIN — Reactivate user
+#
+# Authority: Architecture 21.6 (authoritative endpoint spec) + 'Every admin
+# operation: verify permission -> perform action -> insert event_ledger
+# ADMIN_ACTION'. The `user_status` enum (PENDING/ACTIVE/SUSPENDED/DELETED)
+# and `users.status` already exist; login already requires status ACTIVE.
+#
+# Recorded decisions (2026-08 session instruction — most sensible defaults):
+# - Enforcement: JWTAuthentication rejects SUSPENDED/DELETED users on every
+#   authenticated request (auth.py), so suspension takes effect immediately
+#   for existing sessions without revoking auth_sessions — reactivation
+#   restores access with no re-login. DELETED is rejected the same way
+#   (defensive; no delete endpoint exists in DEV).
+# - Transitions: suspend ACTIVE|PENDING -> SUSPENDED (PENDING users can never
+#   authenticate anyway — suspending pre-empts a first login); reactivate
+#   SUSPENDED -> ACTIVE only. Re-applying the current state is an idempotent
+#   no-op (200, changed=false); every other transition (incl. anything from
+#   DELETED) is 409 (DELETED is terminal).
+# - Optional `reason` (suspend) / `reason` (reactivate) recorded in the
+#   ADMIN_ACTION metadata; no new columns (updated_at + event ledger are the
+#   audit trail — no schema change).
+# - Audited: ADMIN_ACTION (action USER_SUSPENDED / USER_REACTIVATED) +
+#   ADMIN_ACCESS security event, matching the admin-action precedent.
+
+def _set_user_status(admin_user_id: str, roles: list[str], target_user_id: str,
+                     target_status: str, action: str, allowed_from: tuple[str, ...],
+                     reason: str | None, request_id: str | None = None) -> dict:
+    target = fetchone("SELECT id::text, status::text FROM edutrust.users WHERE id=%s", [target_user_id])
+    if not target:
+        raise ApiError("RESOURCE_NOT_FOUND", "User not found.", 404)
+    changed = False
+    with tx():
+        if target["status"] == target_status:
+            changed = False  # idempotent no-op
+        elif target["status"] in allowed_from:
+            execute("UPDATE edutrust.users SET status=%s, updated_at=now() WHERE id=%s AND status=%s",
+                    [target_status, target_user_id, target["status"]])
+            changed = True
+        else:
+            raise ApiError("CONFLICT",
+                           f"User status {target['status']} cannot transition to {target_status}.", 409)
+    write_event("ADMIN_ACTION", "user", target_user_id, actor_user_id=admin_user_id, actor_role="ADMIN",
+                request_id=request_id, metadata={"action": action, "target_status": target_status,
+                                                 "changed": changed, "reason": reason})
+    write_security_event("ADMIN_ACCESS", user_id=admin_user_id, severity=2,
+                         metadata={"entity": "user_status", "target_user_id": target_user_id,
+                                   "action": action, "request_id": request_id})
+    return {"user": {"id": target_user_id, "status": target_status if changed else target["status"]}, "changed": changed}
+
+
+def suspend_user(admin_user_id: str, roles: list[str], target_user_id: str, reason: str | None, request_id: str | None = None) -> dict:
+    return _set_user_status(admin_user_id, roles, target_user_id, "SUSPENDED", "USER_SUSPENDED",
+                            ("ACTIVE", "PENDING"), reason, request_id)
+
+
+def reactivate_user(admin_user_id: str, roles: list[str], target_user_id: str, reason: str | None, request_id: str | None = None) -> dict:
+    return _set_user_status(admin_user_id, roles, target_user_id, "ACTIVE", "USER_REACTIVATED",
+                            ("SUSPENDED",), reason, request_id)
+
 # ---- Vertical Slice 3 session execution / report services ----
 
 def _session_access_row(session_id: str) -> dict:

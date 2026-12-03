@@ -69,5 +69,12 @@ class JWTAuthentication(BaseAuthentication):
         )
         if not session or session["revoked_at"] is not None or session["expires_at"] <= dj_timezone.now():
             raise AuthenticationFailed("SESSION_REVOKED")
+        # R10 user suspension: a SUSPENDED/DELETED user is rejected even with a
+        # still-valid token+session, so suspension takes effect immediately for
+        # existing sessions (login itself already requires status ACTIVE).
+        # Sessions are NOT auto-revoked — reactivation restores access.
+        user = fetchone("SELECT status::text FROM edutrust.users WHERE id=%s", [user_id])
+        if not user or user["status"] in ("SUSPENDED", "DELETED"):
+            raise AuthenticationFailed("USER_SUSPENDED")
         principal = Principal(id=user_id, roles=list(payload.get("roles") or []), session_id=session_id)
         return (principal, token)

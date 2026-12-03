@@ -278,6 +278,28 @@ def internal_notifications_send_pending(request):
     return Response({"data": result, "request_id": getattr(request, "request_id", None)})
 
 
+# ---- R10 (VS10 plan candidate) User status admin — Architecture API 21.6 ----
+# POST /admin/users/:id/suspend | reactivate — ADMIN only. Suspended users are
+# rejected by JWTAuthentication on every authenticated request (immediate
+# effect on existing sessions; login already requires status ACTIVE). Audited.
+@api_view(["POST"])
+@require_roles("ADMIN")
+def admin_users_suspend(request, user_id: str):
+    from .services import suspend_user
+    reason = str((request.data or {}).get("reason") or "").strip() or None
+    result = suspend_user(request.user.id, request.user.roles, user_id, reason, request_id=getattr(request, "request_id", None))
+    return Response({"data": result, "request_id": getattr(request, "request_id", None)})
+
+
+@api_view(["POST"])
+@require_roles("ADMIN")
+def admin_users_reactivate(request, user_id: str):
+    from .services import reactivate_user
+    reason = str((request.data or {}).get("reason") or "").strip() or None
+    result = reactivate_user(request.user.id, request.user.roles, user_id, reason, request_id=getattr(request, "request_id", None))
+    return Response({"data": result, "request_id": getattr(request, "request_id", None)})
+
+
 # ---- R11 (reads-only sub-scope, approved 2026-08) Ledger administration reads ----
 # Architecture API 14.5: GET /admin/ledger/transactions + GET /admin/ledger/transactions/:id
 # (OPS/ADMIN, audited). POST /admin/ledger/reversals is NOT approved (reversal
