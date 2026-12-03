@@ -730,6 +730,8 @@ def process_mock_provider_event(payment_id: str, event_type: str, provider_event
             execute("UPDATE edutrust.payments SET status='FAILED', failed_at=now(), provider_transaction_id=%s, updated_at=now() WHERE id=%s", [f"mock_tx_{payment_id}", payment_id])
             execute("UPDATE edutrust.payment_provider_events SET status='PROCESSED', processed_at=now(), updated_at=now() WHERE id=%s", [event_id])
             write_event("PAYMENT_FAILED", "payment", payment_id, request_id=request_id, metadata={"provider_event_id": provider_event_id, "dev_mock": True})
+            # R12 extension: parent notified in-app (same tx).
+            _notify_payment_failed(payment_id)
             return {"duplicate": False, "provider_event_id": provider_event_id, "payment_status": "FAILED", "booking_status": payment["booking_status"], "session_id": None}
 
         # payment.confirmed
@@ -772,6 +774,8 @@ def process_mock_provider_event(payment_id: str, event_type: str, provider_event
         execute("UPDATE edutrust.payment_provider_events SET status='PROCESSED', processed_at=now(), updated_at=now() WHERE id=%s", [event_id])
         write_event("PAYMENT_CONFIRMED", "payment", payment_id, request_id=request_id, metadata={"provider_event_id": provider_event_id, "dev_mock": True})
         write_event("BOOKING_CONFIRMED", "booking", payment["booking_id"], request_id=request_id, metadata={"session_id": session["id"], "dev_mock": True})
+        # R12 extension: parent + teacher notified in-app (same tx).
+        _notify_payment_confirmed(payment_id)
         return {"duplicate": False, "provider_event_id": provider_event_id, "payment_status": "CONFIRMED", "booking_status": "BOOKED", "session_id": session["id"], "session_status": session["status"]}
 
 
@@ -985,12 +989,36 @@ def get_admin_payment_detail(user_id: str, roles: list[str], payment_id: str, re
 #   review requested, dispute update) have no itemized recipient+message
 #   approval -> NOT created (owner lock, see slice report).
 
+# Extension (owner-approved defaults, 2026-08 — "choose sensible default
+# recipients and copy yourself"): the remaining Architecture 20.2 events that
+# have an implemented trigger, mapped to recipients + copy:
+#   PAYMENT_CONFIRMED (normal confirm, booking -> BOOKED) -> parent "Booking
+#       confirmed"; teacher "New booking" (one notification per recipient —
+#       the booking and its payment are a single business fact)
+#   PAYMENT_FAILED -> parent "Payment failed"
+#   SESSION_COMPLETED -> parent + teacher "Session completed"
+#   REPORT_CREATED -> parent "Session report available"
+#   DISPUTE_OPENED -> every OPS/ADMIN user "New dispute opened" (triage; the
+#       dispute may be unassigned at open)
+#   DISPUTE_RESOLVED -> the dispute opener "Dispute resolved"
+# NOT covered (no implemented trigger — documented, not decided): booking
+# cancelled (no cancellation endpoint until R4), session approaching (needs a
+# scheduled job — R15/R16), review requested (no review-request action exists
+# in the approved flow). The LATE-payment confirm branch (booking EXPIRED,
+# auto-refund) creates no notification: its edge-case copy is a separate
+# decision; the refund lifecycle is visible in payment reads.
 _IN_APP_COPY = {
     "REFUND_REJECTED": "Refund request rejected",
     "REFUND_CANCELLED": "Refund process cancelled",
     "TEACHER_VERIFIED": "Verification approved",
     "TEACHER_REJECTED": "Verification rejected",
     "PAYOUT_FAILED": "Payout failed; support/ops reviewing",
+    "PAYMENT_CONFIRMED": "Booking confirmed",
+    "PAYMENT_FAILED": "Payment failed",
+    "SESSION_COMPLETED": "Session completed",
+    "REPORT_CREATED": "Session report available",
+    "DISPUTE_OPENED": "New dispute opened",
+    "DISPUTE_RESOLVED": "Dispute resolved",
 }
 
 _EVENT_TYPE_ENUM_VALUES = frozenset({
@@ -1005,10 +1033,11 @@ _EVENT_TYPE_ENUM_VALUES = frozenset({
 })
 
 
-def _notify_in_app(user_id: str, event_key: str, entity_type: str, entity_id: str) -> None:
-    """Insert one IN_APP notification (title/body = approved UX copy).
+def _notify_in_app(user_id: str, event_key: str, entity_type: str, entity_id: str, copy: str | None = None) -> None:
+    """Insert one IN_APP notification (title/body = approved UX copy; `copy`
+    overrides the per-event default for recipient-specific wording).
     Called inside the caller's business transaction (Architecture 20.4)."""
-    copy = _IN_APP_COPY[event_key]
+    copy = copy or _IN_APP_COPY[event_key]
     event_type = event_key if event_key in _EVENT_TYPE_ENUM_VALUES else None
     execute(
         """
@@ -1058,6 +1087,80 @@ def _notify_teacher_verification(event_key: str, teacher_profile_id: str, verifi
     row = fetchone("SELECT user_id::text FROM edutrust.teacher_profiles WHERE id=%s", [teacher_profile_id])
     if row:
         _notify_in_app(row["user_id"], event_key, "teacher_verification", verification_id)
+
+
+def _payment_recipients(payment_id: str) -> dict | None:
+    return fetchone(
+        """
+        SELECT p.booking_id::text, pp.user_id::text AS parent_user, tp.user_id::text AS teacher_user
+        FROM edutrust.payments p
+        JOIN edutrust.bookings b ON b.id=p.booking_id
+        JOIN edutrust.parent_profiles pp ON pp.id=b.parent_id
+        JOIN edutrust.teacher_profiles tp ON tp.id=b.teacher_id
+        WHERE p.id=%s
+        """,
+        [payment_id],
+    )
+
+
+def _notify_payment_confirmed(payment_id: str) -> None:
+    """Normal payment confirmation (booking -> BOOKED): parent + teacher."""
+    p = _payment_recipients(payment_id)
+    if not p:
+        return
+    if p["parent_user"]:
+        _notify_in_app(p["parent_user"], "PAYMENT_CONFIRMED", "booking", p["booking_id"])
+    if p["teacher_user"]:
+        _notify_in_app(p["teacher_user"], "PAYMENT_CONFIRMED", "booking", p["booking_id"], copy="New booking")
+
+
+def _notify_payment_failed(payment_id: str) -> None:
+    p = _payment_recipients(payment_id)
+    if p and p["parent_user"]:
+        _notify_in_app(p["parent_user"], "PAYMENT_FAILED", "payment", payment_id)
+
+
+def _notify_session_completed(session_id: str) -> None:
+    s = fetchone(
+        """
+        SELECT pp.user_id::text AS parent_user, tp.user_id::text AS teacher_user
+        FROM edutrust.sessions s
+        JOIN edutrust.parent_profiles pp ON pp.id=s.parent_id
+        JOIN edutrust.teacher_profiles tp ON tp.id=s.teacher_id
+        WHERE s.id=%s
+        """,
+        [session_id],
+    )
+    if not s:
+        return
+    for u in (s["parent_user"], s["teacher_user"]):
+        if u:
+            _notify_in_app(u, "SESSION_COMPLETED", "session", session_id)
+
+
+def _notify_report_created(report_id: str, session_id: str) -> None:
+    s = fetchone(
+        """
+        SELECT pp.user_id::text
+        FROM edutrust.sessions s JOIN edutrust.parent_profiles pp ON pp.id=s.parent_id
+        WHERE s.id=%s
+        """,
+        [session_id],
+    )
+    if s:
+        _notify_in_app(s["user_id"], "REPORT_CREATED", "session_report", report_id)
+
+
+def _notify_ops_admin_all(event_key: str, entity_type: str, entity_id: str) -> None:
+    rows = fetchall("SELECT user_id::text FROM edutrust.user_roles WHERE role IN ('OPS','ADMIN')")
+    for r in rows:
+        _notify_in_app(r["user_id"], event_key, entity_type, entity_id)
+
+
+def _notify_dispute_resolved(dispute_id: str) -> None:
+    d = fetchone("SELECT opened_by_user_id::text FROM edutrust.disputes WHERE id=%s", [dispute_id])
+    if d and d["opened_by_user_id"]:
+        _notify_in_app(d["opened_by_user_id"], "DISPUTE_RESOLVED", "dispute", dispute_id)
 
 
 def list_own_notifications(user_id: str, params: dict, request_id: str | None = None) -> dict:
@@ -1321,6 +1424,8 @@ def complete_session(user_id: str, roles: list[str], session_id: str, request_id
             [session_id],
         )
         write_event("SESSION_COMPLETED", "session", session_id, actor_user_id=user_id, actor_role="ADMIN" if is_admin else "TEACHER", request_id=request_id, metadata={"attendance_status": "PRESENT"})
+        # R12 extension: parent + teacher notified in-app (same tx).
+        _notify_session_completed(session_id)
         return updated
 
 
@@ -1398,6 +1503,8 @@ def create_session_report(user_id: str, roles: list[str], session_id: str, data:
             if note:
                 execute("INSERT INTO edutrust.student_progress_events (student_id, session_id, report_id, subject_id, event_type, source_type, note, created_by_user_id) VALUES (%s,%s,%s,%s,'PROGRESS_NOTE','TEACHER_REPORT',%s,%s)", [session["student_id"], session_id, report["id"], session["subject_id"], note, user_id]); progress_count += 1
         write_event("REPORT_CREATED", "session_report", report["id"], actor_user_id=user_id, actor_role="ADMIN" if is_admin else "TEACHER", request_id=request_id, metadata={"session_id": session_id, "progress_events_created": progress_count})
+        # R12 extension: parent notified in-app (same tx).
+        _notify_report_created(report["id"], session_id)
         report["progress_events_created"] = progress_count
         return report
 
@@ -1737,6 +1844,8 @@ def open_dispute(user_id: str, roles: list[str], data: dict, idempotency_key: st
             actor_user_id=user_id, actor_role="PARENT" if "PARENT" in roles else "TEACHER", request_id=request_id,
             metadata={"category": category, "priority": priority_value, "booking_id": refs["booking_id"], "session_id": session_id, "payment_id": payment_id, "overlay_only": True},
         )
+        # R12 extension: OPS/ADMIN triage notified in-app (same tx).
+        _notify_ops_admin_all("DISPUTE_OPENED", "dispute", dispute["id"])
         response = {"dispute": _serialize_row(dispute)}
         if idempotency_key:
             _idempotency_complete("dispute_open", user_id, idempotency_key, 201, response, "dispute", dispute["id"])
@@ -3445,6 +3554,8 @@ def resolve_dispute(user_id: str, roles: list[str], dispute_id: str, data: dict,
                     request_id=request_id, metadata={"action": action, "refund_id": refund_id, "account_action": None})
         write_event("ADMIN_ACTION", "dispute", dispute_id, actor_user_id=user_id, actor_role=actor_role,
                     request_id=request_id, metadata={"action": f"DISPUTE_RESOLVED:{action}", "dispute_id": dispute_id, "refund_id": refund_id, "request_id": request_id})
+        # R12 extension: the dispute opener is notified in-app (same tx).
+        _notify_dispute_resolved(dispute_id)
         response = {"dispute": _dispute_detail_payload(dispute_id)}
         if refund_detail is not None:
             response["refund"] = refund_detail
