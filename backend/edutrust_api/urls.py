@@ -44,6 +44,8 @@ urlpatterns = [
     path("sessions/<uuid:session_id>/no-show", views.sessions_no_show),
     path("sessions/<uuid:session_id>/report", views.sessions_report),
     path("admin/payments", views.admin_payments),
+    path("admin/payments/<uuid:payment_id>", views.admin_payment_detail),
+    path("admin/bookings", views.admin_bookings),
     path("admin/events", views.admin_events),
     path("admin/security-events", views.admin_security_events),
 

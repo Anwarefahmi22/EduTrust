@@ -804,6 +804,156 @@ def list_admin_events(admin_user_id: str, request_id: str | None = None) -> list
         """
     )
 
+
+# ---- R13 (VS10 plan candidate F3) Admin monitoring completion — the two
+# approved monitoring reads from API Architecture section 21.2 that were not
+# yet implemented: GET /admin/bookings (SUPPORT/OPS/ADMIN) and the redacted
+# GET /admin/payments/:id (OPS/ADMIN). Reads are audited (ADMIN_ACTION +
+# ADMIN_ACCESS security event), matching the VS4 dispute-list / VS6 review-read
+# precedent. No financial side effects. ----
+
+def list_admin_bookings(user_id: str, roles: list[str], params: dict, request_id: str | None = None) -> dict:
+    """Admin booking monitoring list (Architecture API 21.2: SUPPORT/OPS/ADMIN,
+    'Monitor bookings'). Filters: status, parent_id, teacher_id, student_id,
+    from/to (created_at). Keyset pagination (limit default 20 max 100,
+    cursor), same convention as list_admin_disputes. Exposure limited to the
+    display names already used by the dispute list (no contact/PII fields)."""
+    actor_role = "ADMIN" if "ADMIN" in roles else ("OPS" if "OPS" in roles else "SUPPORT")
+    write_event("ADMIN_ACTION", "bookings", None, actor_user_id=user_id, actor_role=actor_role,
+                request_id=request_id, metadata={"action": "READ_ADMIN_BOOKINGS", "admin_list": True})
+    write_security_event("ADMIN_ACCESS", user_id=user_id, severity=2, metadata={"entity": "bookings", "request_id": request_id})
+    conds: list[str] = []
+    sql_params: list = []
+    for field, column in (("status", "b.status::text"), ("parent_id", "b.parent_id::text"),
+                          ("teacher_id", "b.teacher_id::text"), ("student_id", "b.student_id::text")):
+        value = str(params.get(field) or "").strip()
+        if value:
+            conds.append(f"{column}=%s")
+            sql_params.append(value)
+    frm = str(params.get("from") or "").strip()
+    to = str(params.get("to") or "").strip()
+    if frm:
+        conds.append("b.created_at >= %s")
+        sql_params.append(frm)
+    if to:
+        conds.append("b.created_at <= %s")
+        sql_params.append(to)
+    try:
+        limit = max(1, min(int(params.get("limit") or 20), 100))
+    except (TypeError, ValueError):
+        limit = 20
+    cursor = str(params.get("cursor") or "").strip()
+    if cursor:
+        conds.append("b.created_at < (SELECT created_at FROM edutrust.bookings WHERE id=%s)")
+        sql_params.append(cursor)
+    where = (" WHERE " + " AND ".join(conds)) if conds else ""
+    rows = fetchall(
+        f"""
+        SELECT b.id::text, b.booking_number, b.status::text, b.mode::text,
+               b.scheduled_start, b.scheduled_end, b.price_amount::text, b.currency,
+               b.hold_expires_at, b.cancellation_reason, b.cancelled_by_user_id::text, b.cancelled_at,
+               b.created_at,
+               u.full_name AS parent_display_name, sp.display_name AS student_display_name,
+               tp.public_name AS teacher_public_name,
+               s.code AS subject_code, COALESCE(s.name_en, s.name_ar) AS subject_name,
+               al.code AS academic_level_code, COALESCE(al.name_fr, al.name_ar) AS academic_level_name,
+               p.id::text AS payment_id, p.status::text AS payment_status, p.amount::text AS payment_amount,
+               se.id::text AS session_id, se.status::text AS session_status
+        FROM edutrust.bookings b
+        JOIN edutrust.parent_profiles pp ON pp.id=b.parent_id
+        JOIN edutrust.users u ON u.id=pp.user_id
+        JOIN edutrust.student_profiles sp ON sp.id=b.student_id
+        JOIN edutrust.teacher_profiles tp ON tp.id=b.teacher_id
+        JOIN edutrust.subjects s ON s.id=b.subject_id
+        JOIN edutrust.academic_levels al ON al.id=b.academic_level_id
+        LEFT JOIN edutrust.payments p
+               ON p.id=(SELECT p2.id FROM edutrust.payments p2 WHERE p2.booking_id=b.id ORDER BY p2.created_at DESC LIMIT 1)
+        LEFT JOIN edutrust.sessions se ON se.booking_id=b.id
+        {where}
+        ORDER BY b.created_at DESC
+        LIMIT {limit + 1}
+        """,
+        sql_params,
+    )
+    has_more = len(rows) > limit
+    items = _serialize_row_rows(rows[:limit])
+    return {
+        "data": items,
+        "pagination": {"limit": limit, "next_cursor": items[-1]["id"] if has_more else None, "has_more": has_more},
+    }
+
+
+def get_admin_payment_detail(user_id: str, roles: list[str], payment_id: str, request_id: str | None = None) -> dict:
+    """Admin payment detail (Architecture API 21.2: OPS/ADMIN, 'redacted by
+    default'). Role matrix: even OPS/ADMIN see 'Limited/redacted' — the raw
+    provider payload and normalized event payloads are NEVER returned; their
+    presence is exposed as booleans only. Audited (ADMIN_ACTION +
+    ADMIN_ACCESS security event)."""
+    actor_role = "ADMIN" if "ADMIN" in roles else "OPS"
+    write_event("ADMIN_ACTION", "payment", payment_id, actor_user_id=user_id, actor_role=actor_role,
+                request_id=request_id, metadata={"action": "READ_PAYMENT_DETAIL"})
+    write_security_event("ADMIN_ACCESS", user_id=user_id, severity=2,
+                         metadata={"entity": "payment", "entity_id": payment_id, "request_id": request_id})
+    row = fetchone(
+        """
+        SELECT p.id::text, p.booking_id::text, p.parent_id::text, p.provider::text, p.provider_transaction_id,
+               p.idempotency_key, p.amount::text, p.currency, p.provider_fee_amount::text, p.status::text,
+               p.initiated_at, p.confirmed_at, p.failed_at, p.refunded_at, p.created_at, p.updated_at,
+               (p.raw_provider_payload IS DISTINCT FROM '{}'::jsonb) AS raw_provider_payload_present,
+               b.id::text AS booking_id_out, b.booking_number, b.status::text AS booking_status,
+               b.scheduled_start AS booking_scheduled_start, b.scheduled_end AS booking_scheduled_end,
+               tp.public_name AS teacher_public_name, sp.display_name AS student_display_name,
+               s.code AS subject_code, COALESCE(s.name_en, s.name_ar) AS subject_name,
+               al.code AS academic_level_code, COALESCE(al.name_fr, al.name_ar) AS academic_level_name
+        FROM edutrust.payments p
+        JOIN edutrust.bookings b ON b.id=p.booking_id
+        JOIN edutrust.teacher_profiles tp ON tp.id=b.teacher_id
+        JOIN edutrust.student_profiles sp ON sp.id=b.student_id
+        JOIN edutrust.subjects s ON s.id=b.subject_id
+        JOIN edutrust.academic_levels al ON al.id=b.academic_level_id
+        WHERE p.id=%s
+        """,
+        [payment_id],
+    )
+    if not row:
+        raise ApiError("RESOURCE_NOT_FOUND", "Payment not found.", 404)
+    refunds = fetchall(
+        """
+        SELECT r.id::text, r.refund_type::text, r.status::text, r.requested_amount::text, r.approved_amount::text,
+               r.currency, r.provider_refund_id, r.dispute_id::text, r.reason_code, r.approved_at,
+               r.provider_submitted_at, r.completed_at, r.failed_at
+        FROM edutrust.refunds r WHERE r.payment_id=%s ORDER BY r.created_at
+        """,
+        [payment_id],
+    )
+    events = fetchall(
+        """
+        SELECT e.id::text, e.provider_event_id, e.provider_transaction_id, e.provider_refund_id,
+               e.event_type, e.status::text, e.amount::text, e.currency, e.occurred_at, e.received_at,
+               e.processed_at, e.processing_attempts,
+               (e.normalized_payload IS DISTINCT FROM '{}'::jsonb) AS normalized_payload_present
+        FROM edutrust.payment_provider_events e WHERE e.payment_id=%s ORDER BY e.received_at
+        """,
+        [payment_id],
+    )
+    payment = _serialize_row_rows([row])[0]
+    payment["raw_provider_payload_present"] = bool(payment["raw_provider_payload_present"])
+    return {
+        "payment": payment,
+        "booking": {
+            "booking_number": row["booking_number"],
+            "status": row["booking_status"],
+            "teacher_public_name": row["teacher_public_name"],
+            "student_display_name": row["student_display_name"],
+            "subject_code": row["subject_code"],
+            "subject_name": row["subject_name"],
+            "academic_level_code": row["academic_level_code"],
+            "academic_level_name": row["academic_level_name"],
+        },
+        "refunds": _serialize_row_rows(refunds),
+        "provider_events": _serialize_row_rows(events),
+    }
+
 # ---- Vertical Slice 3 session execution / report services ----
 
 def _session_access_row(session_id: str) -> dict:

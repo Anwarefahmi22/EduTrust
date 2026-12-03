@@ -220,6 +220,25 @@ def admin_payments(request):
     from .services import list_admin_payments
     return Response({"data": list_admin_payments(request.user.id, request_id=getattr(request, "request_id", None)), "request_id": getattr(request, "request_id", None)})
 
+
+# ---- R13 (VS10 plan candidate F3) Admin monitoring completion ----
+# Architecture API 21.2: GET /admin/bookings (SUPPORT/OPS/ADMIN) and the
+# redacted GET /admin/payments/:id (OPS/ADMIN). Reads only; audited in services.
+
+@api_view(["GET"])
+@require_roles("SUPPORT", "OPS", "ADMIN")
+def admin_bookings(request):
+    from .services import list_admin_bookings
+    result = list_admin_bookings(request.user.id, request.user.roles, request.query_params, request_id=getattr(request, "request_id", None))
+    return Response({"data": result["data"], "pagination": result["pagination"], "request_id": getattr(request, "request_id", None)})
+
+
+@api_view(["GET"])
+@require_roles("OPS", "ADMIN")
+def admin_payment_detail(request, payment_id: str):
+    from .services import get_admin_payment_detail
+    return Response({"data": get_admin_payment_detail(request.user.id, request.user.roles, payment_id, request_id=getattr(request, "request_id", None)), "request_id": getattr(request, "request_id", None)})
+
 @api_view(["GET"])
 @require_roles("ADMIN")
 def admin_events(request):
