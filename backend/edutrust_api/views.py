@@ -255,6 +255,26 @@ def notifications_mark_read(request, notification_id: str):
     from .services import mark_notification_read
     return Response({"data": mark_notification_read(request.user.id, notification_id, request_id=getattr(request, "request_id", None)), "request_id": getattr(request, "request_id", None)})
 
+
+# ---- R11 (reads-only sub-scope, approved 2026-08) Ledger administration reads ----
+# Architecture API 14.5: GET /admin/ledger/transactions + GET /admin/ledger/transactions/:id
+# (OPS/ADMIN, audited). POST /admin/ledger/reversals is NOT approved (reversal
+# semantics unspecified; financial mutation) and is not implemented.
+
+@api_view(["GET"])
+@require_roles("OPS", "ADMIN")
+def admin_ledger_transactions(request):
+    from .services import list_admin_ledger_transactions
+    result = list_admin_ledger_transactions(request.user.id, request.user.roles, request.query_params, request_id=getattr(request, "request_id", None))
+    return Response({"data": result["data"], "pagination": result["pagination"], "request_id": getattr(request, "request_id", None)})
+
+
+@api_view(["GET"])
+@require_roles("OPS", "ADMIN")
+def admin_ledger_transaction_detail(request, transaction_id: str):
+    from .services import get_admin_ledger_transaction
+    return Response({"data": get_admin_ledger_transaction(request.user.id, request.user.roles, transaction_id, request_id=getattr(request, "request_id", None)), "request_id": getattr(request, "request_id", None)})
+
 @api_view(["GET"])
 @require_roles("ADMIN")
 def admin_events(request):

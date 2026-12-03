@@ -1093,6 +1093,103 @@ def list_own_notifications(user_id: str, params: dict, request_id: str | None = 
     }
 
 
+# ---- R11 (VS10 plan candidate B, reads-only sub-scope) Ledger administration
+# READS. Authority: API Architecture v1.0 14.5 'Suggested endpoints' — the two
+# reads are APPROVED for implementation by the owner (2026-08, session
+# instruction to pick the most sensible list):
+#   GET /admin/ledger/transactions      OPS/ADMIN — search ledger transactions
+#   GET /admin/ledger/transactions/:id  OPS/ADMIN — view transaction + entries
+# NOT approved / NOT implemented: POST /admin/ledger/reversals (ADMIN) —
+# reversal semantics are unspecified (which statuses are reversible, period
+# locking, authorization policy) and it is a financial mutation; it remains
+# blocked on owner decisions. "All admin ledger access/actions are audited"
+# (14.5) -> both reads are audited (ADMIN_ACTION + ADMIN_ACCESS security
+# event), matching the R13 admin-read precedent. Read-only: no writes.
+
+def list_admin_ledger_transactions(user_id: str, roles: list[str], params: dict, request_id: str | None = None) -> dict:
+    """GET /admin/ledger/transactions (Architecture 14.5, OPS/ADMIN). Filters:
+    transaction_type, status, booking_id, payment_id, payout_id, from/to
+    (created_at). Keyset pagination (limit default 20 max 100, cursor)."""
+    actor_role = "ADMIN" if "ADMIN" in roles else "OPS"
+    write_event("ADMIN_ACTION", "ledger_transactions", None, actor_user_id=user_id, actor_role=actor_role,
+                request_id=request_id, metadata={"action": "READ_ADMIN_LEDGER", "admin_list": True})
+    write_security_event("ADMIN_ACCESS", user_id=user_id, severity=2, metadata={"entity": "ledger_transactions", "request_id": request_id})
+    conds: list[str] = []
+    sql_params: list = []
+    for field, column in (("transaction_type", "lt.transaction_type::text"), ("status", "lt.status::text"),
+                          ("booking_id", "lt.booking_id::text"), ("payment_id", "lt.payment_id::text"),
+                          ("payout_id", "lt.payout_id::text")):
+        value = str(params.get(field) or "").strip()
+        if value:
+            conds.append(f"{column}=%s")
+            sql_params.append(value)
+    frm = str(params.get("from") or "").strip()
+    to = str(params.get("to") or "").strip()
+    if frm:
+        conds.append("lt.created_at >= %s")
+        sql_params.append(frm)
+    if to:
+        conds.append("lt.created_at <= %s")
+        sql_params.append(to)
+    try:
+        limit = max(1, min(int(params.get("limit") or 20), 100))
+    except (TypeError, ValueError):
+        limit = 20
+    cursor = str(params.get("cursor") or "").strip()
+    if cursor:
+        conds.append("lt.created_at < (SELECT created_at FROM edutrust.ledger_transactions WHERE id=%s)")
+        sql_params.append(cursor)
+    where = (" WHERE " + " AND ".join(conds)) if conds else ""
+    rows = fetchall(
+        f"""
+        SELECT lt.id::text, lt.transaction_type::text, lt.status::text,
+               lt.booking_id::text, lt.payment_id::text, lt.payout_id::text, lt.reference, lt.created_at,
+               COUNT(le.id)::int AS entry_count
+        FROM edutrust.ledger_transactions lt
+        LEFT JOIN edutrust.ledger_entries le ON le.ledger_transaction_id=lt.id
+        {where}
+        GROUP BY lt.id
+        ORDER BY lt.created_at DESC
+        LIMIT {limit + 1}
+        """,
+        sql_params,
+    )
+    has_more = len(rows) > limit
+    items = _serialize_row_rows(rows[:limit])
+    return {
+        "data": items,
+        "pagination": {"limit": limit, "next_cursor": items[-1]["id"] if has_more else None, "has_more": has_more},
+    }
+
+
+def get_admin_ledger_transaction(user_id: str, roles: list[str], transaction_id: str, request_id: str | None = None) -> dict:
+    """GET /admin/ledger/transactions/:id (Architecture 14.5, OPS/ADMIN):
+    transaction + entries. Read-only, audited. 404 for unknown ids."""
+    actor_role = "ADMIN" if "ADMIN" in roles else "OPS"
+    write_event("ADMIN_ACTION", "ledger_transaction", transaction_id, actor_user_id=user_id, actor_role=actor_role,
+                request_id=request_id, metadata={"action": "READ_LEDGER_TRANSACTION"})
+    write_security_event("ADMIN_ACCESS", user_id=user_id, severity=2,
+                         metadata={"entity": "ledger_transaction", "entity_id": transaction_id, "request_id": request_id})
+    row = fetchone(
+        """
+        SELECT id::text, transaction_type::text, status::text,
+               booking_id::text, payment_id::text, payout_id::text, reference, created_at
+        FROM edutrust.ledger_transactions WHERE id=%s
+        """,
+        [transaction_id],
+    )
+    if not row:
+        raise ApiError("RESOURCE_NOT_FOUND", "Ledger transaction not found.", 404)
+    entries = fetchall(
+        """
+        SELECT id::text, account_type::text, direction::text, amount::text, currency, memo, created_at
+        FROM edutrust.ledger_entries WHERE ledger_transaction_id=%s ORDER BY created_at, id
+        """,
+        [transaction_id],
+    )
+    return {"transaction": _serialize_row_rows([row])[0], "entries": _serialize_row_rows(entries)}
+
+
 def mark_notification_read(user_id: str, notification_id: str, request_id: str | None = None) -> dict:
     """POST /notifications/:id/read (Architecture 20.4): mark OWN
     notification READ (status + read_at). Foreign/unknown ids -> 404

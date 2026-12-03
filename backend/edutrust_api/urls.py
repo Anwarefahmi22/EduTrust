@@ -62,6 +62,8 @@ urlpatterns = [
     path("teacher/payouts/<uuid:payout_id>", views.teacher_payouts_detail),
     path("admin/payouts/process", views.admin_payouts_process),
     path("admin/payouts", views.admin_payouts),
+    path("admin/ledger/transactions", views.admin_ledger_transactions),
+    path("admin/ledger/transactions/<uuid:transaction_id>", views.admin_ledger_transaction_detail),
 
     # Vertical Slice 6: review moderation
     path("admin/reviews/<uuid:review_id>/moderate", views.admin_reviews_moderate),
