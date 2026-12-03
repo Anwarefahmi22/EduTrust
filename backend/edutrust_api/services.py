@@ -702,6 +702,152 @@ def run_payment_timeout_job(user_id: str, roles: list[str], request_id: str | No
                          metadata={"entity": "jobs_payment_timeout", "request_id": request_id})
     return summary
 
+
+def run_trust_metrics_job(user_id: str, roles: list[str], request_id: str | None = None) -> dict:
+    """POST /internal/jobs/recalc-trust-metrics (R15 job 5 of 8 / R16 —
+    Planning §11 'Metrics worker | Recalculate teacher trust metrics | Only
+    worker can update derived metrics'; SM §13.4 'reviews + sessions +
+    bookings + disputes -> Metrics Worker -> teacher_trust_metrics ->
+    Teacher Trust Profile API'; schema trigger trg_teacher_trust_metrics_
+    protect blocks every writer except one with
+    edutrust.internal_metric_update=on).
+
+    Recorded decisions (2026-08 session instruction — most sensible defaults;
+    the derived-metric spec is partly INFERRED, so each definition is noted):
+    - Manual OPS/ADMIN trigger, same convention as jobs 1/2 (no scheduler in
+      DEV; recurring execution is R21). Audited (ADMIN_ACTION
+      RECALC_TRUST_METRICS + ADMIN_ACCESS jobs_trust_metrics).
+    - Pure recalculation from the source-of-truth tables (sessions, reviews,
+      bookings, disputes) — one set-based upsert for every teacher_profile, so
+      the table always mirrors the sources; idempotent by construction.
+    - Metric definitions (schema columns are the fixed target):
+      * completed_sessions_count = sessions status COMPLETED.
+      * verified_rating = AVG(reviews.rating) over is_verified + status
+        VISIBLE reviews only — moderated states (FLAGGED/HIDDEN/REMOVED) are
+        moderation interventions excluded from the 'verified' aggregate
+        (SM §10.3: REMOVED 'excluded from ... metrics'; the product principle
+        is verified reviews). NULL when none.
+      * review_count = same population as verified_rating.
+      * attendance_rate = 100 * attended / (attended + teacher_absent) where
+        attended = attendance_status IN (PRESENT, PARTIAL, STUDENT_ABSENT)
+        (teacher was at the appointment; PARTIAL counts as attended;
+        STUDENT_ABSENT means the teacher showed) and teacher_absent =
+        TEACHER_ABSENT. NO_SHOW_TEACHER requires admin confirmation (SM §8.6),
+        so the status is authoritative when computed. NULL when no assessable
+        session.
+      * cancellation_rate = 100 * CANCELLED / (BOOKED + COMPLETED + CANCELLED)
+        bookings — booking-level (a cancellation while PAYMENT_PENDING has no
+        session, so session-level would understate). NULL when none.
+      * dispute_rate = 100 * disputes (status OPEN/UNDER_REVIEW/RESOLVED —
+        REJECTED/CANCELLED are dismissed) attached to a settled session
+        (COMPLETED/NO_SHOW_*) / settled sessions, capped at 100 (multiple
+        disputes can attach to one settled session; the schema CHECK keeps
+        the column 0-100). NULL when none.
+      * repeat_booking_rate = 100 * students with >= 2 delivered bookings
+        (BOOKED/COMPLETED) / distinct students with delivered bookings. NULL
+        when none.
+      * avg_response_seconds = NULL — no response-time source exists in the
+        approved schema; not invented.
+    - Only this worker path sets edutrust.internal_metric_update=on (SET
+      LOCAL inside its transaction), satisfying 'only worker can update
+      derived metrics' — the trigger guard is verified by tests.
+    """
+    actor_role = "ADMIN" if "ADMIN" in roles else "OPS"
+    with tx():
+        execute("SET LOCAL edutrust.internal_metric_update = on")
+        updated = execute(
+            """
+            WITH s AS (
+              SELECT teacher_id,
+                count(*) FILTER (WHERE status = 'COMPLETED')::int AS completed_sessions_count,
+                CASE WHEN count(*) FILTER (WHERE attendance_status IN ('PRESENT','PARTIAL','STUDENT_ABSENT','TEACHER_ABSENT')) > 0
+                     THEN round(100.0 * count(*) FILTER (WHERE attendance_status IN ('PRESENT','PARTIAL','STUDENT_ABSENT'))
+                                / count(*) FILTER (WHERE attendance_status IN ('PRESENT','PARTIAL','STUDENT_ABSENT','TEACHER_ABSENT')), 2)
+                     ELSE NULL END AS attendance_rate,
+                count(*) FILTER (WHERE status IN ('COMPLETED','NO_SHOW_STUDENT','NO_SHOW_TEACHER'))::int AS settled_sessions
+              FROM edutrust.sessions
+              GROUP BY teacher_id
+            ),
+            b AS (
+              SELECT teacher_id,
+                CASE WHEN count(*) FILTER (WHERE status IN ('BOOKED','COMPLETED','CANCELLED')) > 0
+                     THEN round(100.0 * count(*) FILTER (WHERE status = 'CANCELLED')
+                                / count(*) FILTER (WHERE status IN ('BOOKED','COMPLETED','CANCELLED')), 2)
+                     ELSE NULL END AS cancellation_rate,
+                count(DISTINCT student_id) FILTER (WHERE status IN ('BOOKED','COMPLETED'))::int AS delivered_students
+              FROM edutrust.bookings
+              GROUP BY teacher_id
+            ),
+            rs AS (
+              SELECT teacher_id, count(*)::int AS repeat_students
+              FROM (
+                SELECT teacher_id, student_id
+                FROM edutrust.bookings
+                WHERE status IN ('BOOKED','COMPLETED')
+                GROUP BY teacher_id, student_id
+                HAVING count(*) >= 2
+              ) t
+              GROUP BY teacher_id
+            ),
+            d AS (
+              SELECT ses.teacher_id, count(*)::int AS disputes
+              FROM edutrust.disputes dip
+              JOIN edutrust.sessions ses ON ses.id = dip.session_id
+              WHERE dip.status IN ('OPEN','UNDER_REVIEW','RESOLVED')
+                AND ses.status IN ('COMPLETED','NO_SHOW_STUDENT','NO_SHOW_TEACHER')
+              GROUP BY ses.teacher_id
+            ),
+            r AS (
+              SELECT teacher_id,
+                round(avg(rating)::numeric, 2) AS verified_rating,
+                count(*)::int AS review_count
+              FROM edutrust.reviews
+              WHERE is_verified AND status = 'VISIBLE'
+              GROUP BY teacher_id
+            )
+            INSERT INTO edutrust.teacher_trust_metrics AS m
+              (teacher_id, completed_sessions_count, attendance_rate, cancellation_rate,
+               avg_response_seconds, verified_rating, review_count, dispute_rate,
+               repeat_booking_rate, calculated_at)
+            SELECT tp.id,
+              COALESCE(s.completed_sessions_count, 0),
+              s.attendance_rate,
+              b.cancellation_rate,
+              NULL,
+              r.verified_rating,
+              COALESCE(r.review_count, 0),
+              CASE WHEN s.settled_sessions > 0
+                   THEN LEAST(100.0, round(100.0 * COALESCE(d.disputes, 0) / s.settled_sessions, 2))
+                   ELSE NULL END,
+              CASE WHEN b.delivered_students > 0
+                   THEN round(100.0 * COALESCE(rs.repeat_students, 0) / b.delivered_students, 2)
+                   ELSE NULL END,
+              now()
+            FROM edutrust.teacher_profiles tp
+            LEFT JOIN s ON s.teacher_id = tp.id
+            LEFT JOIN b ON b.teacher_id = tp.id
+            LEFT JOIN rs ON rs.teacher_id = tp.id
+            LEFT JOIN d ON d.teacher_id = tp.id
+            LEFT JOIN r ON r.teacher_id = tp.id
+            ON CONFLICT (teacher_id) DO UPDATE SET
+              completed_sessions_count = EXCLUDED.completed_sessions_count,
+              attendance_rate = EXCLUDED.attendance_rate,
+              cancellation_rate = EXCLUDED.cancellation_rate,
+              avg_response_seconds = EXCLUDED.avg_response_seconds,
+              verified_rating = EXCLUDED.verified_rating,
+              review_count = EXCLUDED.review_count,
+              dispute_rate = EXCLUDED.dispute_rate,
+              repeat_booking_rate = EXCLUDED.repeat_booking_rate,
+              calculated_at = EXCLUDED.calculated_at
+            """
+        )
+    write_event("ADMIN_ACTION", "teacher", None, actor_user_id=user_id, actor_role=actor_role,
+                request_id=request_id,
+                metadata={"action": "RECALC_TRUST_METRICS", "job": True, "teachers_updated": updated})
+    write_security_event("ADMIN_ACCESS", user_id=user_id, severity=2,
+                         metadata={"entity": "jobs_trust_metrics", "request_id": request_id})
+    return {"teachers_updated": updated}
+
 # ---- Vertical Slice 2 payment lifecycle services (DEV mock only) ----
 
 def _serialize_row(row: dict) -> dict:

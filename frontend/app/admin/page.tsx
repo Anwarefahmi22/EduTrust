@@ -285,6 +285,14 @@ export default function AdminDashboardShell() {
       addLog(`Payment-timeout job: expired ${d.expired_bookings ?? 0}, stale ${d.stale_open_payments ?? 0}, recon-required ${(d.reconciliation_required || []).length} — access audited`)
     } catch (e: any) { setJobResult(`Payment-timeout job rejected: ${e.message}`); addLog(`Payment-timeout job rejected: ${e.message}`) }
   }
+  async function runTrustMetricsJob() {
+    try {
+      const res: any = await apiPost('/api/v1/internal/jobs/recalc-trust-metrics', {}, token)
+      const d = res.data || {}
+      setJobResult(`Trust metrics: ${d.teachers_updated ?? 0} teacher profile(s) recalculated (sessions/reviews/bookings/disputes) — derived-table write guard satisfied`)
+      addLog(`Trust-metrics job: ${d.teachers_updated ?? 0} teacher(s) recalculated — access audited`)
+    } catch (e: any) { setJobResult(`Trust-metrics job rejected: ${e.message}`); addLog(`Trust-metrics job rejected: ${e.message}`) }
+  }
 
   return <>
     <section className="card"><span className="badge warning">Admin / OPS shell</span><h1>Admin Dashboard</h1><p className="muted">Admin users are seeded/created outside public registration. Sensitive access is logged.</p></section>
@@ -489,6 +497,9 @@ export default function AdminDashboardShell() {
       <br/><br/>
       <p><b>Payment timeout / reconciliation</b> — expire stale PAYMENT_PENDING bookings past their hold, release their slots, reconcile open payments against stored provider proof (failed proof → payment FAILED; confirmed proof on an open payment → flagged <code>reconciliation_required</code>, never auto-confirmed), and report lingering stale pending payments.</p>
       <button onClick={runPaymentTimeoutJob} disabled={!token}>Run payment timeout / reconciliation</button>
+      <br/><br/>
+      <p><b>Trust metrics (R16)</b> — recalculate <code>teacher_trust_metrics</code> for every teacher from sessions / reviews / bookings / disputes (the only path allowed to write the derived table — DB trigger guard). Pure recalculation: idempotent, and it always mirrors the source tables.</p>
+      <button onClick={runTrustMetricsJob} disabled={!token}>Recalculate trust metrics</button>
       {jobResult && <p className="muted">{jobResult}</p>}
     </section>
     {payDetail && <section className="card"><span className="badge info">Redacted drilldown — access audited</span><h2>Payment detail {payDetailFor}</h2>
