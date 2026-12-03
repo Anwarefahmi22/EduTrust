@@ -572,6 +572,136 @@ def run_hold_expiry_job(user_id: str, roles: list[str], request_id: str | None =
                          metadata={"entity": "jobs_hold_expiry", "request_id": request_id})
     return result
 
+
+def run_payment_timeout_job(user_id: str, roles: list[str], request_id: str | None = None) -> dict:
+    """POST /internal/jobs/payment-timeout (R15 job 2 of 8 — Planning §11
+    'Payment timeout/reconciliation job | Detect stale payment pending
+    states | Do not auto-confirm without provider proof').
+
+    Recorded decisions (2026-08 session instruction — most sensible defaults):
+    - Manual OPS/ADMIN trigger, same convention as job 1 / the R15 notification
+      worker (no scheduler in DEV; recurring execution is R21). Audited
+      (ADMIN_ACTION RUN_PAYMENT_TIMEOUT_JOB + ADMIN_ACCESS jobs_payment_timeout).
+    - TIMEOUT half: PAYMENT_PENDING bookings past their own hold_expires_at ->
+      EXPIRED + slot released (AVAILABLE, hold fields cleared). Job 1
+      explicitly deferred PAYMENT_PENDING bookings to this job; the deadline is
+      the booking's existing hold_expires_at (no new policy invented).
+    - RECONCILIATION half (never invents provider state):
+      * a PROCESSED 'payment.failed' provider proof on an open (INITIATED/
+        PENDING) payment -> payment reconciled to FAILED (failed_at set,
+        PAYMENT_FAILED event + in-app parent notification — same effect as the
+        mock/fail path, but driven by the stored proof).
+      * a PROCESSED 'payment.confirmed' provider proof on a payment still
+        open is a contradictory state (unreachable under the atomic provider-
+        event processing; re-applying the confirmation would double-post the
+        ledger). The job does NOT auto-confirm and does NOT re-apply: it flags
+        the payment in `reconciliation_required` and writes the existing
+        PAYMENT_RECONCILIATION_REQUIRED anomaly event. This is the explicit
+        enforcement of the critical rule 'do not auto-confirm without provider
+        proof'.
+      * no proof -> the payment is left untouched (no auto-confirm, no
+        invented failure). A late provider confirmation still flows through
+        the designed R6 late-payment path (confirm + auto-refund).
+    - DETECTION half: open payments on hold-expired bookings (any booking
+      state) are reported as `stale_open_payments` — detection only, no
+      state change (they remain late-payment candidates).
+    - Idempotent: every mutation is state-guarded (FOR UPDATE locks on
+      booking + payments); a repeated run makes zero changes and only
+      re-reports the lingering stale pending payments.
+    """
+    actor_role = "ADMIN" if "ADMIN" in roles else "OPS"
+    summary = {
+        "expired_bookings": 0, "expired_booking_ids": [],
+        "failures_reconciled": 0,
+        "reconciliation_required": [],
+        "stale_open_payments": 0, "stale_open_payment_ids": [],
+    }
+    with tx():
+        bookings = fetchall(
+            """
+            SELECT b.id::text, b.availability_slot_id::text
+            FROM edutrust.bookings b
+            WHERE b.status='PAYMENT_PENDING'
+              AND b.hold_expires_at IS NOT NULL AND b.hold_expires_at <= now()
+            ORDER BY b.hold_expires_at
+            FOR UPDATE
+            """
+        )
+        for booking in bookings:
+            payments = fetchall(
+                """
+                SELECT p.id::text, p.status::text
+                FROM edutrust.payments p
+                WHERE p.booking_id=%s AND p.status IN ('INITIATED','PENDING')
+                ORDER BY p.created_at
+                FOR UPDATE
+                """,
+                [booking["id"]],
+            )
+            for payment in payments:
+                confirmed_proof = fetchone(
+                    """
+                    SELECT id::text FROM edutrust.payment_provider_events
+                    WHERE payment_id=%s AND provider='OTHER' AND event_type='payment.confirmed' AND status='PROCESSED'
+                    LIMIT 1
+                    """,
+                    [payment["id"]],
+                )
+                failed_proof = fetchone(
+                    """
+                    SELECT id::text, provider_event_id FROM edutrust.payment_provider_events
+                    WHERE payment_id=%s AND provider='OTHER' AND event_type='payment.failed' AND status='PROCESSED'
+                    LIMIT 1
+                    """,
+                    [payment["id"]],
+                )
+                if confirmed_proof:
+                    # Contradictory state — flag, never auto-confirm (critical rule).
+                    summary["reconciliation_required"].append(payment["id"])
+                    write_event("PAYMENT_RECONCILIATION_REQUIRED", "payment", payment["id"],
+                                actor_user_id=user_id, actor_role=actor_role, request_id=request_id,
+                                metadata={"job": "payment_timeout", "contradiction": "confirmed_proof_with_open_payment"})
+                elif failed_proof:
+                    execute("UPDATE edutrust.payments SET status='FAILED', failed_at=now(), updated_at=now() WHERE id=%s", [payment["id"]])
+                    summary["failures_reconciled"] += 1
+                    write_event("PAYMENT_FAILED", "payment", payment["id"],
+                                actor_user_id=user_id, actor_role=actor_role, request_id=request_id,
+                                metadata={"job": "payment_timeout", "provider_event_id": failed_proof["provider_event_id"]})
+                    _notify_payment_failed(payment["id"])
+                else:
+                    summary["stale_open_payments"] += 1
+                    summary["stale_open_payment_ids"].append(payment["id"])
+            execute("UPDATE edutrust.bookings SET status='EXPIRED', updated_at=now() WHERE id=%s", [booking["id"]])
+            execute("UPDATE edutrust.availability_slots SET status='AVAILABLE', held_until=NULL, held_by_parent_id=NULL, updated_at=now() WHERE id=%s", [booking["availability_slot_id"]])
+            summary["expired_bookings"] += 1
+            summary["expired_booking_ids"].append(booking["id"])
+        # Detection: lingering open payments on hold-expired bookings in any
+        # state (e.g. expired by an earlier run — late-payment candidates).
+        lingering = fetchall(
+            """
+            SELECT p.id::text
+            FROM edutrust.payments p JOIN edutrust.bookings b ON b.id=p.booking_id
+            WHERE p.status IN ('INITIATED','PENDING')
+              AND b.hold_expires_at IS NOT NULL AND b.hold_expires_at <= now()
+              AND b.status <> 'PAYMENT_PENDING'
+            ORDER BY p.created_at
+            """
+        )
+        for row in lingering:
+            if row["id"] not in summary["stale_open_payment_ids"]:
+                summary["stale_open_payments"] += 1
+                summary["stale_open_payment_ids"].append(row["id"])
+    write_event("ADMIN_ACTION", "payment", None, actor_user_id=user_id, actor_role=actor_role,
+                request_id=request_id,
+                metadata={"action": "RUN_PAYMENT_TIMEOUT_JOB", "job": True,
+                          "expired_bookings": summary["expired_bookings"],
+                          "failures_reconciled": summary["failures_reconciled"],
+                          "reconciliation_required": len(summary["reconciliation_required"]),
+                          "stale_open_payments": summary["stale_open_payments"]})
+    write_security_event("ADMIN_ACCESS", user_id=user_id, severity=2,
+                         metadata={"entity": "jobs_payment_timeout", "request_id": request_id})
+    return summary
+
 # ---- Vertical Slice 2 payment lifecycle services (DEV mock only) ----
 
 def _serialize_row(row: dict) -> dict:

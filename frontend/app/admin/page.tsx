@@ -277,6 +277,14 @@ export default function AdminDashboardShell() {
       addLog(`Hold-expiry job: expired ${d.expired ?? 0} — access audited`)
     } catch (e: any) { setJobResult(`Hold-expiry job rejected: ${e.message}`); addLog(`Hold-expiry job rejected: ${e.message}`) }
   }
+  async function runPaymentTimeoutJob() {
+    try {
+      const res: any = await apiPost('/api/v1/internal/jobs/payment-timeout', {}, token)
+      const d = res.data || {}
+      setJobResult(`Payment timeout: ${d.expired_bookings ?? 0} booking(s) expired, ${d.failures_reconciled ?? 0} payment(s) reconciled to FAILED (provider proof), ${d.stale_open_payments ?? 0} stale pending payment(s) detected${(d.reconciliation_required || []).length ? `, ${d.reconciliation_required.length} reconciliation-required` : ''}`)
+      addLog(`Payment-timeout job: expired ${d.expired_bookings ?? 0}, stale ${d.stale_open_payments ?? 0}, recon-required ${(d.reconciliation_required || []).length} — access audited`)
+    } catch (e: any) { setJobResult(`Payment-timeout job rejected: ${e.message}`); addLog(`Payment-timeout job rejected: ${e.message}`) }
+  }
 
   return <>
     <section className="card"><span className="badge warning">Admin / OPS shell</span><h1>Admin Dashboard</h1><p className="muted">Admin users are seeded/created outside public registration. Sensitive access is logged.</p></section>
@@ -478,6 +486,9 @@ export default function AdminDashboardShell() {
       <p className="muted">Manual OPS/ADMIN triggers for the Planning §11 background jobs (no scheduler in DEV — recurring execution is R21 infrastructure). Each run is idempotent and safe to retry, and audited (ADMIN_ACTION + ADMIN_ACCESS).</p>
       <p><b>Hold expiry</b> — expire HELD bookings past their <code>hold_expires_at</code> and release their slots (PAYMENT_PENDING bookings are out of scope — separate payment-timeout job).</p>
       <button onClick={runHoldExpiryJob} disabled={!token}>Expire held bookings</button>
+      <br/><br/>
+      <p><b>Payment timeout / reconciliation</b> — expire stale PAYMENT_PENDING bookings past their hold, release their slots, reconcile open payments against stored provider proof (failed proof → payment FAILED; confirmed proof on an open payment → flagged <code>reconciliation_required</code>, never auto-confirmed), and report lingering stale pending payments.</p>
+      <button onClick={runPaymentTimeoutJob} disabled={!token}>Run payment timeout / reconciliation</button>
       {jobResult && <p className="muted">{jobResult}</p>}
     </section>
     {payDetail && <section className="card"><span className="badge info">Redacted drilldown — access audited</span><h2>Payment detail {payDetailFor}</h2>
