@@ -364,11 +364,14 @@ def sessions_no_show(request, session_id: str):
     from .services import record_session_no_show
     return Response({"data": record_session_no_show(request.user.id, request.user.roles, session_id, (request.data or {}).get("no_show_type") or "STUDENT", request_id=getattr(request, "request_id", None)), "request_id": getattr(request, "request_id", None)})
 
-@api_view(["GET", "POST"])
+@api_view(["GET", "POST", "PATCH"])
 def sessions_report(request, session_id: str):
-    from .services import create_session_report, get_session_report_for_user
+    from .services import create_session_report, get_session_report_for_user, update_session_report
     if request.method == "GET":
         return Response({"data": get_session_report_for_user(request.user.id, request.user.roles, session_id, request_id=getattr(request, "request_id", None)), "request_id": getattr(request, "request_id", None)})
+    if request.method == "PATCH":
+        # R14 — report correction (assigned teacher or ADMIN/OPS; audited).
+        return Response({"data": update_session_report(request.user.id, request.user.roles, session_id, request.data or {}, request_id=getattr(request, "request_id", None)), "request_id": getattr(request, "request_id", None)})
     if "TEACHER" not in request.user.roles and "ADMIN" not in request.user.roles:
         from .errors import ApiError
         raise ApiError("FORBIDDEN", "Only the assigned teacher can create this report.", 403)

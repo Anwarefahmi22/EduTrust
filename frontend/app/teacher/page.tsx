@@ -23,6 +23,10 @@ export default function TeacherDashboardShell() {
   const [verifResult, setVerifResult] = useState('')
   const [notifications, setNotifications] = useState<any[]>([])
   const [notifFilter, setNotifFilter] = useState('')
+  // R14 — teacher report correction (PATCH /sessions/:id/report)
+  const [repSessionId, setRepSessionId] = useState('')
+  const [rep, setRep] = useState<any | null>(null)
+  const [repEdit, setRepEdit] = useState<any>({})
   const addLog = (m: string) => setLog((l) => [m, ...l].slice(0, 12))
   // R12 in-app notifications (UI baseline T-44: list + filters by
   // booking/session/report/payout/verification) via the approved endpoints.
@@ -50,6 +54,38 @@ export default function TeacherDashboardShell() {
   async function completeSession() { const res:any=await apiPost(`/api/v1/sessions/${sessionId}/complete`,{},token); addLog(`Session ${res.data.status}`) }
   async function studentNoShow() { const res:any=await apiPost(`/api/v1/sessions/${sessionId}/no-show`,{no_show_type:'STUDENT'},token); addLog(`No-show ${res.data.status}`) }
   async function submitReport() { const res:any=await apiPost(`/api/v1/sessions/${sessionId}/report`,{topics_covered:['Linear equations'],skills_practiced:['Solving equations'],participation:'HIGH',teacher_observations:'Good work',homework:'Exercises 1-3',recommended_revision:'Review basics',next_objectives:['Functions']},token); addLog(`Report ${res.data.id}; progress ${res.data.progress_events_created}`) }
+  // R14 — report correction: load an existing report, edit fields, PATCH.
+  async function loadReport() {
+    const res:any = await apiGet(`/api/v1/sessions/${repSessionId}/report`, token)
+    setRep(res.data)
+    setRepEdit({
+      topics_covered: (res.data.topics_covered || []).join(', '),
+      skills_practiced: (res.data.skills_practiced || []).join(', '),
+      participation: res.data.participation || '',
+      teacher_observations: res.data.teacher_observations || '',
+      homework: res.data.homework || '',
+      recommended_revision: res.data.recommended_revision || '',
+      next_objectives: (res.data.next_objectives || []).join(', '),
+      progress_indicator: res.data.progress_indicator ?? '',
+    })
+    addLog(`Report ${res.data.id} loaded (${(res.data.progress_events || []).length} progress events)`)
+  }
+  async function updateReport() {
+    const list = (s: string) => (s || '').split(',').map(x => x.trim()).filter(Boolean)
+    const body: any = {
+      topics_covered: list(repEdit.topics_covered),
+      skills_practiced: list(repEdit.skills_practiced),
+      participation: repEdit.participation || null,
+      teacher_observations: repEdit.teacher_observations || null,
+      homework: repEdit.homework || null,
+      recommended_revision: repEdit.recommended_revision || null,
+      next_objectives: list(repEdit.next_objectives),
+      progress_indicator: (repEdit.progress_indicator === '' || repEdit.progress_indicator === undefined) ? null : Number(repEdit.progress_indicator),
+    }
+    const res:any = await apiPatch(`/api/v1/sessions/${repSessionId}/report`, body, token)
+    setRep(res.data)
+    addLog(`Report updated — changed=${res.data.changed}${res.data.changed_fields && res.data.changed_fields.length ? ` (${res.data.changed_fields.join(', ')})` : ''}; ${res.data.progress_events_recreated ?? 0} progress events regenerated`)
+  }
 
   async function loadMyReviews() {
     const res: any = await apiGet('/api/v1/reviews', token)
@@ -104,6 +140,25 @@ export default function TeacherDashboardShell() {
       <div className="card"><h2>2. Profile</h2><button className="primary" onClick={updateProfile} disabled={!token}>Update profile</button></div>
       <div className="card"><h2>3. Subject/Pricing</h2><input placeholder="subject_id" value={subjectId} onChange={e=>setSubjectId(e.target.value)} style={{width:'100%',padding:8}}/><br/><input placeholder="academic_level_id" value={levelId} onChange={e=>setLevelId(e.target.value)} style={{width:'100%',padding:8,marginTop:8}}/><br/><br/><button className="primary" onClick={addSubject} disabled={!token||!subjectId||!levelId}>Add subject</button></div>
       <div className="card"><h2>4. Availability</h2><button className="primary" onClick={createSlot} disabled={!token}>Create slot</button> <button onClick={bookings} disabled={!token}>Bookings</button> <button onClick={sessions} disabled={!token}>Sessions</button><br/><br/><input placeholder="session_id" value={sessionId} onChange={e=>setSessionId(e.target.value)} style={{width:'100%',padding:8}}/><br/><br/><button onClick={startSession} disabled={!sessionId}>Start</button> <button onClick={completeSession} disabled={!sessionId}>Complete</button> <button onClick={studentNoShow} disabled={!sessionId}>Student no-show</button> <button onClick={submitReport} disabled={!sessionId}>Submit report</button></div>
+      <div className="card"><h2>5. Report correction (R14)</h2><p className="muted">Load an existing report and PATCH it. Assigned teacher only; edits are audited (REPORT_UPDATED) and regenerate progress events to keep the student passport consistent.</p>
+        <input placeholder="session_id (with report)" value={repSessionId} onChange={e=>setRepSessionId(e.target.value)} style={{width:'100%',padding:8}}/>
+        <br/><button onClick={loadReport} disabled={!token||!repSessionId}>Load report</button>
+        {rep && <div style={{marginTop:10}}>
+          <label>Topics (comma-sep)<br/><input value={repEdit.topics_covered||''} onChange={e=>setRepEdit((p: any)=>({...p,topics_covered:e.target.value}))} style={{width:'100%',padding:8}}/></label>
+          <br/><label>Skills (comma-sep)<br/><input value={repEdit.skills_practiced||''} onChange={e=>setRepEdit((p: any)=>({...p,skills_practiced:e.target.value}))} style={{width:'100%',padding:8}}/></label>
+          <br/><label>Next objectives (comma-sep)<br/><input value={repEdit.next_objectives||''} onChange={e=>setRepEdit((p: any)=>({...p,next_objectives:e.target.value}))} style={{width:'100%',padding:8}}/></label>
+          <br/><label>Participation<br/>
+            <select value={repEdit.participation||''} onChange={e=>setRepEdit((p: any)=>({...p,participation:e.target.value}))} style={{width:'100%',padding:8}}>
+              <option value="">(clear)</option>{['LOW','MEDIUM','HIGH','EXCELLENT'].map(v=><option key={v}>{v}</option>)}
+            </select>
+          </label>
+          <br/><label>Teacher observations<br/><input value={repEdit.teacher_observations||''} onChange={e=>setRepEdit((p: any)=>({...p,teacher_observations:e.target.value}))} style={{width:'100%',padding:8}}/></label>
+          <br/><label>Homework<br/><input value={repEdit.homework||''} onChange={e=>setRepEdit((p: any)=>({...p,homework:e.target.value}))} style={{width:'100%',padding:8}}/></label>
+          <br/><label>Recommended revision<br/><input value={repEdit.recommended_revision||''} onChange={e=>setRepEdit((p: any)=>({...p,recommended_revision:e.target.value}))} style={{width:'100%',padding:8}}/></label>
+          <br/><label>Progress indicator (-5..5)<br/><input type="number" min={-5} max={5} value={repEdit.progress_indicator??''} onChange={e=>setRepEdit((p: any)=>({...p,progress_indicator:e.target.value}))} style={{width:100,padding:8}}/></label>
+          <br/><br/><button className="primary" onClick={updateReport} disabled={!token}>Update report</button>
+        </div>}
+      </div>
     </section>
     <section className="card"><span className="badge success">VS4 — Reviews + Dispute visibility</span><h2>VS4 · My Reviews &amp; Disputes</h2>
       <button className="primary" onClick={loadMyReviews} disabled={!token}>Load my reviews</button>

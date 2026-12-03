@@ -1736,6 +1736,108 @@ def get_session_report_for_user(user_id: str, roles: list[str], session_id: str,
     return report
 
 
+def update_session_report(user_id: str, roles: list[str], session_id: str, data: dict, request_id: str | None = None) -> dict:
+    """R14 — PATCH /sessions/:id/report (teacher correction of an existing report).
+
+    Recorded decisions (session instruction: most sensible defaults, noted here;
+    closes the report-correction loop flagged as out of scope at dispute P2 —
+    dispute 'edit' action = REPORT_CORRECTION_REQUIRED, Event = REPORT_UPDATED):
+    - WHO: the assigned teacher (any time) or ADMIN/OPS (same convention as the
+      other session endpoints; admin edits additionally audited ADMIN_ACTION +
+      ADMIN_ACCESS). Parents read-only.
+    - WHAT: PATCH semantics — absent fields keep current values; an explicit
+      null clears a text field. Rejected: {} or only-unknown fields -> 400
+      VALIDATION_ERROR (idempotent re-send of the same values -> 200, changed
+      false — same convention as R7 student PATCH).
+    - WHEN: session COMPLETED + report exists (422 / 404, same guards as create).
+    - PROGRESS EVENTS: regenerated from the corrected report contents only when
+      an event-producing field (topics/skills/observations/homework/recommended
+      revision/next objectives) actually changed — keeps the student passport
+      consistent with the latest report; no delete guards/triggers on
+      student_progress_events (verified), and the corrected values (not the old
+      ones) are what the passport should show.
+    - EVENT: REPORT_UPDATED (entity session_report) on every edit;
+      REPORT_CREATED is not re-emitted.
+    """
+    _LISTS = {"topics_covered", "skills_practiced", "next_objectives"}
+    _TEXTS = {"teacher_observations", "homework", "recommended_revision"}
+    _EVENT_FIELDS = _LISTS | _TEXTS
+    UNSET = object()
+    with tx():
+        session = fetchone(
+            """
+            SELECT s.id::text, s.status::text, s.teacher_id::text, s.student_id::text, s.subject_id::text, tp.user_id::text AS teacher_user_id
+            FROM edutrust.sessions s JOIN edutrust.teacher_profiles tp ON tp.id=s.teacher_id
+            WHERE s.id=%s FOR UPDATE
+            """,
+            [session_id],
+        )
+        if not session:
+            raise ApiError("RESOURCE_NOT_FOUND", "Session not found.", 404)
+        is_admin = "ADMIN" in roles or "OPS" in roles
+        if session["teacher_user_id"] != user_id and not is_admin:
+            raise ApiError("FORBIDDEN", "Only the assigned teacher can edit this report.", 403)
+        if session["status"] != "COMPLETED":
+            raise ApiError("INVALID_STATE_TRANSITION", "Report can only be edited for a completed session.", 422, {"session_status": session["status"]})
+        old = fetchone(
+            "SELECT id::text, topics_covered, skills_practiced, participation::text, teacher_observations, homework, recommended_revision, next_objectives, progress_indicator FROM edutrust.session_reports WHERE session_id=%s FOR UPDATE",
+            [session_id],
+        )
+        if not old:
+            raise ApiError("RESOURCE_NOT_FOUND", "No report exists for this session yet.", 404)
+        changed: list[str] = []
+        for field in ("topics_covered", "skills_practiced", "participation", "teacher_observations", "homework", "recommended_revision", "next_objectives", "progress_indicator"):
+            if field in data:
+                value = data[field]
+                if value is None and field not in _TEXTS:
+                    raise ApiError("VALIDATION_ERROR", f"{field} cannot be null.", 400)
+                if field in _LISTS and not isinstance(value, list):
+                    raise ApiError("VALIDATION_ERROR", f"{field} must be a list.", 400)
+                if field == "participation" and value is not None:
+                    value = str(value).upper()
+                    if value not in ("LOW", "MEDIUM", "HIGH", "EXCELLENT"):
+                        raise ApiError("VALIDATION_ERROR", f"Invalid participation value: {value}.", 400)
+                if field == "progress_indicator" and value is not None and not (-5 <= int(value) <= 5):
+                    raise ApiError("VALIDATION_ERROR", "progress_indicator must be between -5 and 5.", 400)
+                if field == "progress_indicator" and value is not None:
+                    value = int(value)
+                if value != old[field]:
+                    changed.append(field)
+        if not changed:
+            # Idempotent no-op re-send (R7 PATCH convention).
+            result = dict(old)
+            result["changed"] = False
+            result["progress_events"] = fetchall("SELECT id::text, event_type::text, topic, note, session_id::text, report_id::text, created_at FROM edutrust.student_progress_events WHERE report_id=%s ORDER BY created_at, id", [old["id"]])
+            return result
+        sets = ", ".join(f"{f}=%s" for f in changed)
+        params = [data[f] for f in changed]
+        report = fetchone(
+            f"UPDATE edutrust.session_reports SET {sets}, updated_at=now() WHERE id=%s RETURNING id::text, session_id::text, teacher_id::text, student_id::text, subject_id::text, topics_covered, skills_practiced, participation::text, teacher_observations, homework, recommended_revision, next_objectives, progress_indicator, created_at, updated_at",
+            params + [old["id"]],
+        )
+        progress_events_created = 0
+        if any(f in _EVENT_FIELDS for f in changed):
+            execute("DELETE FROM edutrust.student_progress_events WHERE report_id=%s", [report["id"]])
+            for topic in report["topics_covered"]:
+                execute("INSERT INTO edutrust.student_progress_events (student_id, session_id, report_id, subject_id, event_type, source_type, topic, created_by_user_id) VALUES (%s,%s,%s,%s,'TOPIC_COVERED','TEACHER_REPORT',%s,%s)", [session["student_id"], session_id, report["id"], session["subject_id"], topic, user_id]); progress_events_created += 1
+            for skill in report["skills_practiced"]:
+                execute("INSERT INTO edutrust.student_progress_events (student_id, session_id, report_id, subject_id, event_type, source_type, topic, created_by_user_id) VALUES (%s,%s,%s,%s,'SKILL_PRACTICED','TEACHER_REPORT',%s,%s)", [session["student_id"], session_id, report["id"], session["subject_id"], skill, user_id]); progress_events_created += 1
+            if report["homework"]:
+                execute("INSERT INTO edutrust.student_progress_events (student_id, session_id, report_id, subject_id, event_type, source_type, note, created_by_user_id) VALUES (%s,%s,%s,%s,'HOMEWORK_ASSIGNED','TEACHER_REPORT',%s,%s)", [session["student_id"], session_id, report["id"], session["subject_id"], report["homework"], user_id]); progress_events_created += 1
+            for note in [report["teacher_observations"], report["recommended_revision"]] + list(report["next_objectives"]):
+                if note:
+                    execute("INSERT INTO edutrust.student_progress_events (student_id, session_id, report_id, subject_id, event_type, source_type, note, created_by_user_id) VALUES (%s,%s,%s,%s,'PROGRESS_NOTE','TEACHER_REPORT',%s,%s)", [session["student_id"], session_id, report["id"], session["subject_id"], note, user_id]); progress_events_created += 1
+        write_event("REPORT_UPDATED", "session_report", report["id"], actor_user_id=user_id, actor_role="ADMIN" if is_admin else "TEACHER", request_id=request_id, metadata={"session_id": session_id, "changed_fields": changed, "progress_events_recreated": progress_events_created})
+        if is_admin:
+            write_event("ADMIN_ACTION", "session_report", report["id"], actor_user_id=user_id, actor_role="ADMIN" if "ADMIN" in roles else "OPS", request_id=request_id, metadata={"action": "UPDATE_SESSION_REPORT", "changed_fields": changed})
+            write_security_event("ADMIN_ACCESS", user_id=user_id, severity=2, metadata={"entity": "session_report", "entity_id": report["id"], "request_id": request_id})
+        report["changed"] = True
+        report["changed_fields"] = changed
+        report["progress_events_recreated"] = progress_events_created
+        report["progress_events"] = fetchall("SELECT id::text, event_type::text, topic, note, session_id::text, report_id::text, created_at FROM edutrust.student_progress_events WHERE report_id=%s ORDER BY created_at, id", [report["id"]])
+        return report
+
+
 # ---- Vertical Slice 4 verified review + basic dispute foundation services ----
 #
 # Baselines implemented here (no new business rules):

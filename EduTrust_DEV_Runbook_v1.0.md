@@ -22,7 +22,7 @@ python scripts/run_migrations.py
 ```
 
 The runner executes the approved chain in order: 001 v1 → 002 v1.1 → 003 v1.2
-(RECONSTRUCTED DRAFT) → 004 v1.3 → 005 v1.4. Never edit migrations.
+(RECONSTRUCTED DRAFT) → 004 v1.3 → 005 v1.4 → 006 v1.5. Never edit migrations.
 
 ## 3. Backend
 
@@ -69,7 +69,10 @@ Next.js server proxies `/api/*` to the backend (see `frontend/next.config.mjs` �
 defaults to `http://localhost:8000` and can be overridden with
 `BACKEND_PROXY_TARGET=http://host:port`. Set `NEXT_PUBLIC_API_BASE_URL` to a full origin
 only when running the frontend against a separate backend host. The backend's default
-`ALLOWED_HOSTS` includes `*.e2b.app` so the sandbox live-preview origin is accepted.
+`ALLOWED_HOSTS` includes `*.e2b.app` **and** `.e2b.app` so the sandbox
+live-preview origin is accepted (Django ≥5.2 `is_same_domain()` only treats a
+leading-dot pattern as a subdomain wildcard — both spellings are listed for
+cross-version safety).
 
 Screens: `/parent` (parent journey dashboard), `/teacher` (teacher dashboard),
 `/admin` (admin/OPS dashboard). Production build: `npm run build`
@@ -115,7 +118,7 @@ Screens: `/parent` (parent journey dashboard), `/teacher` (teacher dashboard),
 ## 6. Verification matrix (all green at `22cfe88`)
 
 ```bash
-./scripts/run_backend_tests.sh                 # 332 passed (0 failed, 0 skipped)  [A-49/A-50: +3, R15 worker: +5, R10: +4, R15 hold-expiry: +3]
+./scripts/run_backend_tests.sh                 # 335 passed (0 failed, 0 skipped)  [A-49/A-50: +3, R15 worker: +5, R10: +4, R15 hold-expiry: +3, R14: +3]
 python tests/e2e_product_flow.py               # 71/71  — full parent journey
 python tests/e2e_refund_lifecycle.py           # VS8 refund lifecycle
 python tests/e2e_dispute_resolution.py         # VS9 dispute resolution
