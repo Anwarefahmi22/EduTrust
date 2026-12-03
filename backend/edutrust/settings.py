@@ -25,7 +25,10 @@ BOOKING_HOLD_DURATION_SECONDS = int(os.getenv("BOOKING_HOLD_DURATION_SECONDS", "
 # The wildcard keeps the backend's own preview origin accepted (the frontend
 # proxies /api to the backend in-sandbox, so this is not required for the
 # primary dashboard preview, but it makes a direct API preview load too).
-ALLOWED_HOSTS = [h.strip() for h in os.getenv("ALLOWED_HOSTS", "localhost,127.0.0.1,0.0.0.0,*.e2b.app").split(",") if h.strip()]
+# Note: this Django version's is_same_domain() only treats a LEADING PERIOD as
+# a subdomain wildcard (".e2b.app"), so both spellings are listed to cover the
+# preview proxy hosts regardless of Django version.
+ALLOWED_HOSTS = [h.strip() for h in os.getenv("ALLOWED_HOSTS", "localhost,127.0.0.1,0.0.0.0,*.e2b.app,.e2b.app").split(",") if h.strip()]
 
 INSTALLED_APPS = [
     "django.contrib.auth",
