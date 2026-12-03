@@ -4,7 +4,7 @@
 API (continuous development milestone toward a working product): parent finds a **verified**
 teacher → books → pays in mock mode → session completes → review and dispute paths work,
 with payout and refund included.
-**Status:** PASS — 67/67 checks
+**Status:** PASS — 71/71 checks
 **Script:** `tests/e2e_product_flow.py` (standalone, established E2E pattern)
 
 ---
@@ -82,11 +82,13 @@ P7_DISPUTE_RESOLUTION_AND_REFUND (PASS)      [VS4/VS9/VS8]
   terminal DB states verified; REFUND_SUCCEEDED + PAYMENT_REFUNDED events written
   full refund released booking B (REFUNDED) + slot B (AVAILABLE) — owner decision
   (unfulfilled flow, Addendum 5.4); session B remains factual SCHEDULED
+  no in-app notification for a SUCCEEDED refund (R12 scope boundary)
 
 P7b_PARTIAL_REFUND_NO_BOOKING_TRANSITION (PASS)
   third booking (control teacher, 1800.00) paid in mock mode
   OPS partial refund 500.00 -> REQUESTED (PARTIAL) -> approve -> provider success
   payment PARTIALLY_REFUNDED; booking stays BOOKED, slot stays BOOKED (Addendum 5.3)
+  no in-app notification for a SUCCEEDED partial refund (R12 scope boundary)
 
 P8_LEDGER_AND_SANITY (PASS)
   entire ledger balanced (total debit = total credit)
@@ -135,3 +137,6 @@ PG_BIN=<pg bin dir> PATH=<venv>:<pg bin dir>:$PATH python tests/e2e_product_flow
 
 Strict boundaries (unchanged): real payment forbidden, real refund forbidden, real payout
 forbidden, production forbidden.
+  teacher in-app notification created (IN_APP/TEACHER_VERIFIED/PENDING,
+  approved copy — R12 in-app core)
+  control (unverified) teacher has no in-app notifications

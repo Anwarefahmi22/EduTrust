@@ -67,6 +67,9 @@ All rows: `channel = 'IN_APP'`, `status = 'PENDING'` (schema default),
 ```text
 New tests:            5/5 PASS (tests/test_notifications_r12.py)
 Full regression:      see companion run — 307 pytest (302 baseline + 5 new)
+Product-flow E2E:     71/71 checks (4 new notification checks: P1 teacher
+                      TEACHER_VERIFIED in-app row, P1b control teacher none,
+                      P7/P7b no notification for SUCCEEDED refunds)
 ```
 
 Test coverage: list/read mechanics (own-only isolation, ordering, pagination,

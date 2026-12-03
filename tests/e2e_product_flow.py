@@ -223,6 +223,12 @@ def main() -> int:
         st, payload = api("GET", f"/api/v1/teachers/{tp1}/trust-profile")
         check("P1", "public trust profile shows IDENTITY_VERIFIED", st == 200 and payload["data"]["verification_status"] == "IDENTITY_VERIFIED", f"{st}")
         check("P1", "TEACHER_VERIFIED event written exactly once", event_count("TEACHER_VERIFIED", vid) == 1)
+        # R12 in-app core (UX Patch 16): the teacher gets the approved in-app notification
+        tu1 = psql(f"SELECT user_id::text FROM edutrust.teacher_profiles WHERE id='{tp1}'")
+        check("P1", "teacher in-app notification (IN_APP/TEACHER_VERIFIED/PENDING, approved copy)",
+              psql(f"SELECT channel::text||'|'||COALESCE(event_type::text,'NULL')||'|'||status::text||'|'||title "
+                   f"FROM edutrust.notifications WHERE user_id='{tu1}' AND entity_id='{vid}'")
+              == "IN_APP|TEACHER_VERIFIED|PENDING|Verification approved")
 
         # ---------------- P1b: control teacher (unverified) ----------------
         print("== P1b_CONTROL_UNVERIFIED_TEACHER ==", flush=True)
@@ -231,6 +237,9 @@ def main() -> int:
         st, payload = api("GET", f"/api/v1/teachers/{tp2}")
         check("P1b", "control teacher is UNVERIFIED with identity_verified=false",
               st == 200 and payload["data"]["verification_status"] == "UNVERIFIED" and payload["data"]["identity_verified"] is False, f"{st}")
+        tu2 = psql(f"SELECT user_id::text FROM edutrust.teacher_profiles WHERE id='{tp2}'")
+        check("P1b", "control (unverified) teacher has no in-app notifications",
+              psql(f"SELECT count(*)::int FROM edutrust.notifications WHERE user_id='{tu2}'") == "0")
 
         # ---------------- P2: parent finds the verified teacher ----------------
         print("== P2_PARENT_FINDS_VERIFIED_TEACHER ==", flush=True)
@@ -418,6 +427,9 @@ def main() -> int:
               f"booking={booking_b_status} slot={slot_b_status}")
         check("P7", "session B remains factual (SCHEDULED — never reverted, SM 14.5)",
               psql(f"SELECT status FROM edutrust.sessions WHERE id='{session_b}'") == "SCHEDULED")
+        # R12 scope boundary: a SUCCEEDED refund is NOT in the approved in-app set (UX Patch 16)
+        check("P7", "no in-app notification for a SUCCEEDED refund (scope boundary, R12)",
+              psql(f"SELECT count(*)::int FROM edutrust.notifications WHERE entity_id='{refund_id}'") == "0")
 
         # ---------------- P7b: partial refund does NOT transition the booking ----------------
         print("== P7b_PARTIAL_REFUND_NO_BOOKING_TRANSITION ==", flush=True)
@@ -442,6 +454,8 @@ def main() -> int:
         check("P7b", "partial refund does NOT transition the booking (stays BOOKED) and slot stays BOOKED (Addendum 5.3)",
               psql(f"SELECT status FROM edutrust.bookings WHERE id='{booking_c}'") == "BOOKED"
               and psql(f"SELECT status FROM edutrust.availability_slots WHERE id='{slot_c}'") == "BOOKED")
+        check("P7b", "no in-app notification for a SUCCEEDED partial refund (scope boundary, R12)",
+              psql(f"SELECT count(*)::int FROM edutrust.notifications WHERE entity_id='{refund_c_id}'") == "0")
 
         # ---------------- P8: ledger + financial sanity ----------------
         print("== P8_LEDGER_AND_SANITY ==", flush=True)
