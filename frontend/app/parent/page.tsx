@@ -27,7 +27,29 @@ export default function ParentDashboardShell() {
   const [myDisputes, setMyDisputes] = useState<any[]>([])
   const [disputeDetail, setDisputeDetail] = useState<any | null>(null)
   const [refundState, setRefundState] = useState('')
+  const [notifications, setNotifications] = useState<any[]>([])
   const addLog = (m: string) => setLog((l) => [m, ...l].slice(0, 12))
+  // R12 in-app notifications (UI baseline P-27: unread/read list, cards,
+  // category icons, target navigation) via the approved endpoints.
+  const CATEGORY_ICON: Record<string, string> = {
+    booking: '📅', payment: '💳', session: '📆', session_report: '📝',
+    dispute: '⚖️', refund: '↩️', payout: '💰', teacher_verification: '✅',
+  }
+  async function loadNotifications() {
+    const res: any = await apiGet('/api/v1/notifications', token)
+    setNotifications(res.data || [])
+    addLog(`Notifications: ${(res.data || []).length}`)
+  }
+  async function markRead(id: string) {
+    await apiPost(`/api/v1/notifications/${id}/read`, {}, token)
+    setNotifications(ns => ns.map(n => (n.id === id ? { ...n, status: 'READ' } : n)))
+    addLog('Notification marked read')
+  }
+  function openTarget(n: any) {
+    if (n.entity_type === 'session' && n.entity_id) { setSessionId(n.entity_id); viewSession() }
+    else if (n.entity_type === 'session_report' && n.entity_id) { setSessionId(n.entity_id); viewReport() }
+    else addLog(`Target: ${n.entity_type || '—'} ${n.entity_id || ''}`)
+  }
   // UX v1.1 Patch 1 parent-facing labels; "completed" (refunded) only when SUCCEEDED.
   const REFUND_PARENT_LABEL: Record<string, string> = {
     REQUESTED: 'Refund requested', APPROVED: 'Refund approved', PROVIDER_PENDING: 'Refund processing',
@@ -176,6 +198,20 @@ export default function ParentDashboardShell() {
           <ul>{(disputeDetail.linked_refunds as any[]).map(r => <li key={r.refund_id}>{refundLabel(r.status)}{r.approved_amount ? ` (${r.approved_amount} ${r.currency})` : ''}</li>)}</ul>
         )}
       </div>}
+    </section>
+    <section className="card"><span className="badge success">R12 — In-app notifications</span><h2>Notifications</h2>
+      <p className="muted">Unread entries are bold; mark them read or open the related target.</p>
+      <button className="primary" onClick={loadNotifications} disabled={!token}>Load notifications</button>
+      <ul style={{marginTop:8}}>
+        {notifications.map(n => {
+          const unread = n.status !== 'READ'
+          return <li key={n.id} style={unread ? { fontWeight: 600 } : { opacity: 0.65 }}>
+            {CATEGORY_ICON[n.entity_type] || '🔔'} {n.title} — <span className="muted">{n.body}</span> · {String(n.created_at).slice(0, 16)}
+            {n.entity_id && <a href="#" onClick={(e) => { e.preventDefault(); openTarget(n) }} style={{marginLeft:8}}>open</a>}
+            {unread ? <button onClick={() => markRead(n.id)} style={{marginLeft:8}}>mark read</button> : <span className="badge" style={{marginLeft:8}}>read</span>}
+          </li>
+        })}
+      </ul>
     </section>
     <section className="card"><h2>Activity</h2>{log.map((l,i)=><p key={i}>{l}</p>)}</section>
   </>

@@ -58,14 +58,32 @@ rows unchanged), no schema change, no new enum values.
    (opener NOT notified — staff triage); dispute resolved (NO_ACTION) →
    opener "Dispute resolved"
 
-## 4. Verification
+## 4. UI completion (approved screens P-27 / T-44)
+
+The approved High-Fidelity UI Design specifies **P-27 — Notifications**
+(parent: unread/read list, notification cards, category icons, target
+navigation) and **T-44 — Notifications** (teacher: list + booking/session/
+report/payout/verification filters), both bound to `GET /notifications` +
+`POST /notifications/:id/read`. Implemented on the existing dashboards
+(`frontend/app/parent/page.tsx`, `frontend/app/teacher/page.tsx`):
+- parent: notifications card — unread bold / read dimmed, category icon per
+  `entity_type`, "open" target navigation (session/report entities load the
+  related detail), "mark read" per card;
+- teacher: notifications card — same list + entity_type filter select
+  (booking/session/report/payout/verification).
+
+Verified: `npm run build` clean (7 routes); production server serves
+`/parent`, `/teacher`, `/admin` — all HTTP 200, notifications sections
+rendered.
+
+## 5. Verification
 
 ```text
 New tests:            5/5 PASS (isolated fresh cluster)
 Full regression:      see companion run — 317 pytest (312 baseline + 5 new)
 ```
 
-## 5. Still open (R12 remainder)
+## 6. Still open (R12 remainder)
 
 - **Delivery model for IN_APP rows** (PENDING → SENT/DELIVERED, the
   `send-pending` worker trigger): R15/R16 + OPS-POL-009 channel policy

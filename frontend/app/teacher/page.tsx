@@ -21,7 +21,25 @@ export default function TeacherDashboardShell() {
   const [verifDocType, setVerifDocType] = useState('')
   const [myVerifs, setMyVerifs] = useState<any[]>([])
   const [verifResult, setVerifResult] = useState('')
+  const [notifications, setNotifications] = useState<any[]>([])
+  const [notifFilter, setNotifFilter] = useState('')
   const addLog = (m: string) => setLog((l) => [m, ...l].slice(0, 12))
+  // R12 in-app notifications (UI baseline T-44: list + filters by
+  // booking/session/report/payout/verification) via the approved endpoints.
+  const CATEGORY_ICON: Record<string, string> = {
+    booking: '📅', payment: '💳', session: '📆', session_report: '📝',
+    dispute: '⚖️', refund: '↩️', payout: '💰', teacher_verification: '✅',
+  }
+  async function loadNotifications() {
+    const res: any = await apiGet('/api/v1/notifications', token)
+    setNotifications(res.data || [])
+    addLog(`Notifications: ${(res.data || []).length}`)
+  }
+  async function markRead(id: string) {
+    await apiPost(`/api/v1/notifications/${id}/read`, {}, token)
+    setNotifications(ns => ns.map(n => (n.id === id ? { ...n, status: 'READ' } : n)))
+    addLog('Notification marked read')
+  }
   async function registerLogin() { await apiPost('/api/v1/auth/register', { role:'TEACHER', full_name:'Teacher User', email, password }); const res:any=await apiPost('/api/v1/auth/login',{identifier:email,password}); setToken(res.data.access_token); addLog('Teacher logged in') }
   async function updateProfile() { const res:any=await apiPatch('/api/v1/teachers/me',{ bio:'Mathematics tutor', teaching_modes:['ONLINE']}, token); addLog(`Profile ${res.data.public_name}`) }
   async function addSubject() { const res:any=await apiPost('/api/v1/teachers/subjects',{subject_id:subjectId, academic_level_id:levelId, price:{amount:'2000.00'}, session_duration_minutes:60},token); addLog(`Subject added ${res.data.id}`) }
@@ -119,6 +137,26 @@ export default function TeacherDashboardShell() {
       {verifResult && <p className="muted">{verifResult}</p>}
       <ul>{myVerifs.map(v=><li key={v.id}>{v.verification_type} · <b>{v.status}</b> · submitted {String(v.submitted_at).slice(0,10)}{v.rejection_reason ? ` — ${v.rejection_reason}` : ''}</li>)}</ul>
       <p className="muted">DEV: document metadata with synthetic storage key only — no real upload. Review is performed by OPS/ADMIN.</p>
+    </section>
+    <section className="card"><span className="badge success">R12 — In-app notifications</span><h2>Notifications</h2>
+      <button className="primary" onClick={loadNotifications} disabled={!token}>Load notifications</button>
+      <select value={notifFilter} onChange={e=>setNotifFilter(e.target.value)} style={{padding:8,marginLeft:8}}>
+        <option value="">all</option>
+        <option value="booking">booking</option>
+        <option value="session">session</option>
+        <option value="session_report">report</option>
+        <option value="payout">payout</option>
+        <option value="teacher_verification">verification</option>
+      </select>
+      <ul style={{marginTop:8}}>
+        {notifications.filter(n => !notifFilter || n.entity_type === notifFilter).map(n => {
+          const unread = n.status !== 'READ'
+          return <li key={n.id} style={unread ? { fontWeight: 600 } : { opacity: 0.65 }}>
+            {CATEGORY_ICON[n.entity_type] || '🔔'} {n.title} — <span className="muted">{n.body}</span> · {String(n.created_at).slice(0, 16)}
+            {unread ? <button onClick={() => markRead(n.id)} style={{marginLeft:8}}>mark read</button> : <span className="badge" style={{marginLeft:8}}>read</span>}
+          </li>
+        })}
+      </ul>
     </section>
     <section className="card"><h2>Activity</h2>{log.map((l,i)=><p key={i}>{l}</p>)}</section>
   </>
