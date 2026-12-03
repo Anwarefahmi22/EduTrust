@@ -1354,6 +1354,89 @@ def mark_notification_read(user_id: str, notification_id: str, request_id: str |
     )
     return {"notification": _serialize_row_rows([n])[0]}
 
+# ---- R15 (notification dispatch job — in-app DEV subset of Planning §11's
+# eight background jobs) — POST /internal/notifications/send-pending ----
+#
+# Authority: API Architecture v1.0 §20.4 ('POST /internal/notifications/
+# send-pending — Internal/OPS — Worker trigger for pending notifications');
+# §20.3 statuses (PENDING, SENT, DELIVERED, FAILED, READ); OPS-POL-009
+# ('what happens if unset: in-app only in non-production'); State Machines
+# v1.0 §20 ('Notification failures must not roll back core business state.
+# They should be retried separately while tracking notification status.').
+#
+# Recorded decisions (2026-08 session instruction — "most sensible default,
+# note the decision in your report"):
+# - Role: OPS or ADMIN manual trigger. There is no separate internal service
+#   identity in DEV; 'Internal/OPS' is modeled as a manual ops trigger, the
+#   same convention as the other manual-ops endpoints (payout process, refund
+#   reconcile). Audited (ADMIN_ACTION + ADMIN_ACCESS) like all admin reads.
+# - IN_APP 'send' in DEV has no external transport: the worker marks the row
+#   PENDING -> DELIVERED in one guarded update, setting sent_at and
+#   delivered_at together (the row already sits in the user's inbox —
+#   list_own_notifications does not filter on status — so delivery is
+#   implicit; a separate observable SENT hop only exists for external
+#   channels, which are out of DEV scope per OPS-POL-009).
+# - PENDING rows on other channels (SMS/EMAIL/PUSH) can never be sent in DEV
+#   (in-app only in non-production): the worker marks them FAILED with a
+#   descriptive error_message so the queue drains cleanly. The R12 business
+#   code never creates such rows, so this path is defensive.
+# - Rows with a future scheduled_for stay PENDING (counted, not failed).
+# - Per-run cap: 100 rows, oldest first; each update is guarded on
+#   status='PENDING', so repeated/concurrent triggers cannot double-process.
+# - The endpoint is a pure command: no Idempotency-Key requirement (the
+#   status guard makes it idempotent); response = run summary.
+
+def send_pending_notifications(user_id: str, roles: list[str], request_id: str | None = None) -> dict:
+    """POST /internal/notifications/send-pending (Architecture 20.4, OPS/ADMIN):
+    the in-app delivery worker trigger. Drains up to 100 PENDING notifications
+    (oldest first): IN_APP due now -> DELIVERED (sent_at+delivered_at); other
+    channels -> FAILED (disabled in DEV, OPS-POL-009); future scheduled_for ->
+    left PENDING. Idempotent (guarded updates); audited."""
+    actor_role = "ADMIN" if "ADMIN" in roles else "OPS"
+    write_event("ADMIN_ACTION", "notifications", None, actor_user_id=user_id, actor_role=actor_role,
+                request_id=request_id, metadata={"action": "SEND_PENDING_NOTIFICATIONS", "worker": True})
+    write_security_event("ADMIN_ACCESS", user_id=user_id, severity=2,
+                         metadata={"entity": "notifications_worker", "request_id": request_id})
+    delivered_ids: list[str] = []
+    failed_ids: list[str] = []
+    skipped_scheduled = 0
+    with tx():
+        rows = fetchall(
+            """
+            SELECT n.id::text, n.channel::text, n.scheduled_for
+            FROM edutrust.notifications n
+            WHERE n.status='PENDING'
+            ORDER BY n.created_at
+            LIMIT 100
+            """
+        )
+        for row in rows:
+            if row["channel"] != "IN_APP":
+                if execute(
+                    "UPDATE edutrust.notifications SET status='FAILED', "
+                    "error_message='channel not enabled in DEV (OPS-POL-009: in-app only in non-production)', "
+                    "updated_at=now() WHERE id=%s AND status='PENDING'", [row["id"]]
+                ):
+                    failed_ids.append(row["id"])
+                continue
+            if row["scheduled_for"] is not None and row["scheduled_for"] > timezone.now():
+                skipped_scheduled += 1
+                continue
+            if execute(
+                "UPDATE edutrust.notifications SET status='DELIVERED', "
+                "sent_at=COALESCE(sent_at, now()), delivered_at=COALESCE(delivered_at, now()), updated_at=now() "
+                "WHERE id=%s AND status='PENDING'", [row["id"]]
+            ):
+                delivered_ids.append(row["id"])
+    return {
+        "processed": len(delivered_ids) + len(failed_ids),
+        "delivered": len(delivered_ids),
+        "failed": len(failed_ids),
+        "skipped_scheduled": skipped_scheduled,
+        "delivered_ids": delivered_ids,
+        "failed_ids": failed_ids,
+    }
+
 # ---- Vertical Slice 3 session execution / report services ----
 
 def _session_access_row(session_id: str) -> dict:

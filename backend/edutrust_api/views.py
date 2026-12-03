@@ -264,6 +264,20 @@ def notifications_mark_read(request, notification_id: str):
     return Response({"data": mark_notification_read(request.user.id, notification_id, request_id=getattr(request, "request_id", None)), "request_id": getattr(request, "request_id", None)})
 
 
+# ---- R15 (notification dispatch job — in-app DEV subset) ----
+# Architecture API 20.4: POST /internal/notifications/send-pending
+# (Internal/OPS — worker trigger for pending notifications). In DEV the
+# 'internal' trigger is a manual OPS/ADMIN command (no separate service
+# identity); in-app delivery is in-process, so the worker marks PENDING ->
+# DELIVERED (sent_at+delivered_at). Audited; idempotent (status-guarded).
+@api_view(["POST"])
+@require_roles("OPS", "ADMIN")
+def internal_notifications_send_pending(request):
+    from .services import send_pending_notifications
+    result = send_pending_notifications(request.user.id, request.user.roles, request_id=getattr(request, "request_id", None))
+    return Response({"data": result, "request_id": getattr(request, "request_id", None)})
+
+
 # ---- R11 (reads-only sub-scope, approved 2026-08) Ledger administration reads ----
 # Architecture API 14.5: GET /admin/ledger/transactions + GET /admin/ledger/transactions/:id
 # (OPS/ADMIN, audited). POST /admin/ledger/reversals is NOT approved (reversal

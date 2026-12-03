@@ -44,6 +44,7 @@ export default function AdminDashboardShell() {
   const [payDetail, setPayDetail] = useState<any | null>(null)
   const [payDetailFor, setPayDetailFor] = useState('')
   const [payDetailError, setPayDetailError] = useState('')
+  const [notifyResult, setNotifyResult] = useState('')
   const [dResolution, setDResolution] = useState('')
   const [dAction, setDAction] = useState('')
   const [dRefundAmount, setDRefundAmount] = useState('')
@@ -227,9 +228,22 @@ export default function AdminDashboardShell() {
   }
   const badgeFor = (s: string | null | undefined) => {
     if (!s) return <span className="muted">—</span>
-    const ok = ['CONFIRMED', 'BOOKED', 'COMPLETED', 'RESOLVED', 'SUCCEEDED', 'VISIBLE', 'PRESENT'].includes(s)
+    const ok = ['CONFIRMED', 'BOOKED', 'COMPLETED', 'RESOLVED', 'SUCCEEDED', 'VISIBLE', 'PRESENT', 'DELIVERED', 'READ'].includes(s)
     const bad = ['FAILED', 'CANCELLED', 'EXPIRED', 'REJECTED', 'REFUND_PENDING', 'NO_SHOW_STUDENT', 'NO_SHOW_TEACHER', 'FLAGGED', 'HIDDEN'].includes(s)
     return <span className={`badge ${ok ? 'success' : bad ? 'danger' : 'info'}`}>{s}</span>
+  }
+
+  // R15 notification dispatch worker trigger (Architecture 20.4, OPS/ADMIN,
+  // manual in DEV — no separate internal service identity). Drains PENDING
+  // in-app notifications to DELIVERED; disabled channels -> FAILED; future
+  // scheduled_for is kept. Idempotent and audited.
+  async function triggerNotificationWorker() {
+    try {
+      const res: any = await apiPost('/api/v1/internal/notifications/send-pending', {}, token)
+      const d = res.data || {}
+      setNotifyResult(`Delivered ${d.delivered ?? 0} · failed ${d.failed ?? 0} · kept (scheduled) ${d.skipped_scheduled ?? 0}`)
+      addLog(`Notification worker: delivered ${d.delivered ?? 0}, failed ${d.failed ?? 0}, scheduled ${d.skipped_scheduled ?? 0} — access audited`)
+    } catch (e: any) { setNotifyResult(`Worker rejected: ${e.message}`); addLog(`Notification worker rejected: ${e.message}`) }
   }
 
   return <>
@@ -412,6 +426,12 @@ export default function AdminDashboardShell() {
         </tr>)}</tbody>
       </table></div>}
       <p className="muted">List read is audited (ADMIN_ACTION). Sensitive drilldown (redacted payment detail) is OPS/ADMIN and audited (ADMIN_ACTION + ADMIN_ACCESS).</p>
+    </section>
+    <section className="card"><span className="badge warning">R15 — Notification dispatch (DEV worker)</span><h2>Notification worker</h2>
+      <p className="muted">Manual OPS/ADMIN trigger for the in-app dispatch worker (Architecture 20.4 <code>/internal/notifications/send-pending</code>). Drains PENDING in-app notifications to DELIVERED; disabled channels are marked FAILED; a future <code>scheduled_for</code> is kept for the next run. Idempotent and audited.</p>
+      <button className="primary" onClick={triggerNotificationWorker} disabled={!token}>Send pending notifications</button>
+      {notifyResult && <p className="muted">{notifyResult}</p>}
+      <p className="muted">Run is audited (ADMIN_ACTION + ADMIN_ACCESS). No external SMS/email/push in non-production (OPS-POL-009: in-app only).</p>
     </section>
     {payDetail && <section className="card"><span className="badge info">Redacted drilldown — access audited</span><h2>Payment detail {payDetailFor}</h2>
       {(() => { const pm = payDetail.payment; const bk = payDetail.booking
