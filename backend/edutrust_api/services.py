@@ -976,6 +976,144 @@ def run_payout_eligibility_job(user_id: str, roles: list[str], request_id: str |
                          metadata={"entity": "jobs_payout_eligibility", "request_id": request_id})
     return summary
 
+
+def run_provider_reconciliation_job(user_id: str, roles: list[str], request_id: str | None = None) -> dict:
+    """POST /internal/jobs/provider-reconciliation (R15 job 7 of 8 —
+    Planning §11 'Provider reconciliation job | Reconcile payment/refund/
+    payout provider states | Must be auditable').
+
+    Recorded decisions (2026-08 session instruction — most sensible defaults):
+    - Manual OPS/ADMIN trigger, same convention as jobs 1/2/5/6 (no scheduler
+      in DEV; recurring execution is R21).
+    - RECONCILIATION = verification, not mutation: a read-only, cluster-wide
+      cross-check of the stored business states against the stored provider
+      proof (PROCESSED rows in payment_provider_events — the DEV mock
+      provider's identity is 'OTHER'; payouts prove themselves via
+      provider_reference). The job makes NO state changes: corrections stay
+      the manual paths already approved (job 2 reconciles stale open
+      payments from proof; reconcile_refund applies out-of-band proof;
+      payout re-processing is a manual OPS/ADMIN act).
+    - Checks (mismatch = reported, never auto-fixed):
+      * payments: CONFIRMED without a PROCESSED 'payment.confirmed' proof,
+        FAILED without a PROCESSED 'payment.failed' proof, or an open
+        (INITIATED/PENDING) payment that DOES carry a PROCESSED proof (the
+        stale-pending state job 2 is designed to reconcile).
+      * refunds: SUCCEEDED without a PROCESSED 'refund.succeeded' proof
+        (or, for the manual out-of-band path, without reconciliation
+        proof on the row — reconcile_refund records
+        reconciliation_source/reference/reconciled_at instead of a
+        provider event), FAILED without a PROCESSED 'refund.failed'
+        proof (or reconciliation proof), or PROVIDER_PENDING that
+        already carries a PROCESSED result event (state not advanced
+        despite proof). REQUESTED/APPROVED/PROVIDER_PENDING without a
+        result event are normal in-flight states (reported as in_flight,
+        not mismatches).
+      * payouts: PAID without a provider_reference (the mock provider always
+        sets one on success), FAILED WITH a provider_reference; PROCESSING
+        is reported as in_flight (mock execution is synchronous, so a
+        persisted PROCESSING row is crash residue).
+    - 'Must be auditable': every run writes ADMIN_ACTION
+      RUN_PROVIDER_RECONCILIATION_JOB (job flag + per-domain counts + up to
+      20 mismatch ids) + ADMIN_ACCESS jobs_provider_reconciliation; the full
+      mismatch lists are returned in the response.
+    """
+    actor_role = "ADMIN" if "ADMIN" in roles else "OPS"
+    mismatches = {"payment": [], "refund": [], "payout": []}
+    in_flight = {"payment": 0, "refund": 0, "payout": 0}
+    with tx():
+        # --- payments ---
+        checked_p = 0
+        for row in fetchall(
+            """
+            SELECT p.id::text, p.status::text,
+                   EXISTS (SELECT 1 FROM edutrust.payment_provider_events e
+                           WHERE e.payment_id=p.id AND e.status='PROCESSED' AND e.event_type='payment.confirmed') AS has_confirmed_proof,
+                   EXISTS (SELECT 1 FROM edutrust.payment_provider_events e
+                           WHERE e.payment_id=p.id AND e.status='PROCESSED' AND e.event_type='payment.failed') AS has_failed_proof
+            FROM edutrust.payments p
+            ORDER BY p.created_at
+            """
+        ):
+            status = row["status"]
+            if status in ("INITIATED", "PENDING"):
+                if row["has_confirmed_proof"] or row["has_failed_proof"]:
+                    mismatches["payment"].append({"id": row["id"], "status": status,
+                                                  "issue": "PROOF_WITHOUT_STATE (job 2 will reconcile on next run)"})
+                else:
+                    in_flight["payment"] += 1
+                continue
+            if status == "CONFIRMED":
+                checked_p += 1
+                if not row["has_confirmed_proof"]:
+                    mismatches["payment"].append({"id": row["id"], "status": status, "issue": "MISSING_CONFIRMED_PROOF"})
+            elif status == "FAILED":
+                checked_p += 1
+                if not row["has_failed_proof"]:
+                    mismatches["payment"].append({"id": row["id"], "status": status, "issue": "MISSING_FAILED_PROOF"})
+        # --- refunds ---
+        checked_r = 0
+        for row in fetchall(
+            """
+            SELECT r.id::text, r.status::text,
+                   EXISTS (SELECT 1 FROM edutrust.payment_provider_events e
+                           WHERE e.refund_id=r.id AND e.status='PROCESSED' AND e.event_type='refund.succeeded') AS has_succeeded_proof,
+                   EXISTS (SELECT 1 FROM edutrust.payment_provider_events e
+                           WHERE e.refund_id=r.id AND e.status='PROCESSED' AND e.event_type='refund.failed') AS has_failed_proof,
+                   r.reconciliation_source IS NOT NULL AS has_reconciliation_proof
+            FROM edutrust.refunds r
+            ORDER BY r.created_at
+            """
+        ):
+            status = row["status"]
+            if status == "PROVIDER_PENDING":
+                if row["has_succeeded_proof"] or row["has_failed_proof"]:
+                    mismatches["refund"].append({"id": row["id"], "status": status, "issue": "PROOF_WITHOUT_STATE"})
+                else:
+                    in_flight["refund"] += 1
+                continue
+            if status in ("SUCCEEDED", "FAILED"):
+                checked_r += 1
+                # Provider proof OR the manual out-of-band reconciliation
+                # proof (reconcile_refund stores reconciliation_source/
+                # reference/reconciled_at on the row instead of a provider
+                # event) are both legitimate terminal-state evidence.
+                ok = (row["has_succeeded_proof"] if status == "SUCCEEDED" else row["has_failed_proof"]) \
+                    or row["has_reconciliation_proof"]
+                if not ok:
+                    mismatches["refund"].append({"id": row["id"], "status": status,
+                                                 "issue": "MISSING_" + ("SUCCEEDED" if status == "SUCCEEDED" else "FAILED") + "_PROOF"})
+        # --- payouts ---
+        checked_y = 0
+        for row in fetchall("SELECT id::text, status::text, provider_reference FROM edutrust.payouts ORDER BY created_at"):
+            status = row["status"]
+            if status == "PROCESSING":
+                in_flight["payout"] += 1
+                continue
+            if status in ("PAID", "FAILED"):
+                checked_y += 1
+                if status == "PAID" and not row["provider_reference"]:
+                    mismatches["payout"].append({"id": row["id"], "status": status, "issue": "MISSING_PROVIDER_REFERENCE"})
+                elif status == "FAILED" and row["provider_reference"]:
+                    mismatches["payout"].append({"id": row["id"], "status": status, "issue": "UNEXPECTED_PROVIDER_REFERENCE"})
+    summary = {
+        "payment": {"checked": checked_p, "in_flight": in_flight["payment"], "mismatches": mismatches["payment"]},
+        "refund": {"checked": checked_r, "in_flight": in_flight["refund"], "mismatches": mismatches["refund"]},
+        "payout": {"checked": checked_y, "in_flight": in_flight["payout"], "mismatches": mismatches["payout"]},
+        "total_mismatches": len(mismatches["payment"]) + len(mismatches["refund"]) + len(mismatches["payout"]),
+    }
+    write_event("ADMIN_ACTION", "payment", None, actor_user_id=user_id, actor_role=actor_role,
+                request_id=request_id,
+                metadata={"action": "RUN_PROVIDER_RECONCILIATION_JOB", "job": True,
+                          "payment_mismatches": len(mismatches["payment"]),
+                          "refund_mismatches": len(mismatches["refund"]),
+                          "payout_mismatches": len(mismatches["payout"]),
+                          "total_mismatches": summary["total_mismatches"],
+                          "mismatch_ids": [m["id"] for m in
+                                           mismatches["payment"] + mismatches["refund"] + mismatches["payout"]][:20]})
+    write_security_event("ADMIN_ACCESS", user_id=user_id, severity=2,
+                         metadata={"entity": "jobs_provider_reconciliation", "request_id": request_id})
+    return summary
+
 # ---- Vertical Slice 2 payment lifecycle services (DEV mock only) ----
 
 def _serialize_row(row: dict) -> dict:

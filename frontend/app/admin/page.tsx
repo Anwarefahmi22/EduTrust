@@ -301,6 +301,15 @@ export default function AdminDashboardShell() {
       addLog(`Payout-eligibility job: ${d.payouts_created ?? 0} draft(s) / ${d.sessions_identified ?? 0} session(s) — access audited`)
     } catch (e: any) { setJobResult(`Payout-eligibility job rejected: ${e.message}`); addLog(`Payout-eligibility job rejected: ${e.message}`) }
   }
+  async function runProviderReconciliationJob() {
+    try {
+      const res: any = await apiPost('/api/v1/internal/jobs/provider-reconciliation', {}, token)
+      const d = res.data || {}
+      const pp = (d.payment || {}) as any; const rr = (d.refund || {}) as any; const yy = (d.payout || {}) as any
+      setJobResult(`Provider reconciliation: ${d.total_mismatches ?? 0} mismatch(es) — payment ${pp.mismatches?.length ?? 0}/${pp.checked ?? 0} checked, refund ${rr.mismatches?.length ?? 0}/${rr.checked ?? 0}, payout ${yy.mismatches?.length ?? 0}/${yy.checked ?? 0} (verification only — corrections stay manual)` + (d.total_mismatches ? `: ${JSON.stringify((pp.mismatches || []).concat(rr.mismatches || [], yy.mismatches || []).slice(0, 5))}` : ''))
+      addLog(`Provider-reconciliation job: ${d.total_mismatches ?? 0} mismatch(es) — access audited`)
+    } catch (e: any) { setJobResult(`Provider-reconciliation job rejected: ${e.message}`); addLog(`Provider-reconciliation job rejected: ${e.message}`) }
+  }
 
   return <>
     <section className="card"><span className="badge warning">Admin / OPS shell</span><h1>Admin Dashboard</h1><p className="muted">Admin users are seeded/created outside public registration. Sensitive access is logged.</p></section>
@@ -511,6 +520,9 @@ export default function AdminDashboardShell() {
       <br/><br/>
       <p><b>Payout eligibility</b> — identify payout-eligible sessions (completed + report + confirmed payment + no open dispute + no full refund), compute net (refund exposure + commission included per Planning §10.5) and create ELIGIBLE payout drafts with a DRAFT ledger. Identification only — mock provider execution stays a manual act (<code>POST /admin/payouts/process</code>).</p>
       <button onClick={runPayoutEligibilityJob} disabled={!token}>Identify eligible payouts</button>
+      <br/><br/>
+      <p><b>Provider reconciliation</b> — cross-check the stored payment / refund / payout states against the stored provider proof (PROCESSED provider events; payout <code>provider_reference</code>). Verification only — it reports mismatches but makes no state changes; corrections stay the manual paths (job 2 for stale open payments, refund reconcile, manual payout processing).</p>
+      <button onClick={runProviderReconciliationJob} disabled={!token}>Run provider reconciliation</button>
       {jobResult && <p className="muted">{jobResult}</p>}
     </section>
     {payDetail && <section className="card"><span className="badge info">Redacted drilldown — access audited</span><h2>Payment detail {payDetailFor}</h2>

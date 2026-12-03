@@ -326,6 +326,19 @@ def internal_jobs_payout_eligibility(request):
     return Response({"data": result, "request_id": getattr(request, "request_id", None)})
 
 
+# R15 job 7 of 8 — Planning §11 'Provider reconciliation job | Reconcile
+# payment/refund/payout provider states | Must be auditable'.
+# Manual DEV trigger (no scheduler in DEV — recurring execution is R21).
+# Verification only (no state changes — corrections stay the manual paths);
+# every run audited.
+@api_view(["POST"])
+@require_roles("OPS", "ADMIN")
+def internal_jobs_provider_reconciliation(request):
+    from .services import run_provider_reconciliation_job
+    result = run_provider_reconciliation_job(request.user.id, request.user.roles, request_id=getattr(request, "request_id", None))
+    return Response({"data": result, "request_id": getattr(request, "request_id", None)})
+
+
 # ---- R10 (VS10 plan candidate) User status admin — Architecture API 21.6 ----
 # POST /admin/users/:id/suspend | reactivate — ADMIN only. Suspended users are
 # rejected by JWTAuthentication on every authenticated request (immediate
