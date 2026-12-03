@@ -528,8 +528,11 @@ def get_booking_for_user(user_id: str, roles: list[str], booking_id: str) -> dic
     return row
 
 
-def expire_held_bookings() -> int:
-    """Internal DEV/job helper for hold expiry. Safe to retry."""
+def expire_held_bookings() -> dict:
+    """Hold-expiry core (Planning §11 job 1: 'Expire stale booking holds —
+    Idempotent; lock booking/slot'). HELD bookings past hold_expires_at ->
+    EXPIRED + slot released, under FOR UPDATE locks. Safe to retry. Returns
+    {'expired': n, 'ids': [booking ids]}."""
     with tx():
         rows = fetchall(
             """
@@ -542,7 +545,32 @@ def expire_held_bookings() -> int:
         for row in rows:
             execute("UPDATE edutrust.bookings SET status='EXPIRED', updated_at=now() WHERE id=%s", [row["id"]])
             execute("UPDATE edutrust.availability_slots SET status='AVAILABLE', held_until=NULL, held_by_parent_id=NULL, updated_at=now() WHERE id=%s", [row["availability_slot_id"]])
-        return len(rows)
+        return {"expired": len(rows), "ids": [row["id"] for row in rows]}
+
+
+def run_hold_expiry_job(user_id: str, roles: list[str], request_id: str | None = None) -> dict:
+    """POST /internal/jobs/expire-held-bookings (R15 job 1 of 8 — Planning §11
+    'Hold expiry job | Expire stale booking holds | Idempotent; lock
+    booking/slot'; 'All jobs must be idempotent and safe to retry').
+
+    Recorded decisions (2026-08 session instruction — most sensible defaults):
+    - Manual OPS/ADMIN trigger, same convention as the R15 notification worker
+      (there is no scheduler in DEV; recurring execution is R21 ops
+      infrastructure). Audited (ADMIN_ACTION EXPIRE_HELD_BOOKINGS +
+      ADMIN_ACCESS). The core expire_held_bookings() is itself idempotent
+      (status-guarded rows + FOR UPDATE locks), so repeated triggers are safe.
+    - Only HELD bookings past hold_expires_at are touched; PAYMENT_PENDING
+      bookings belong to the separate payment-timeout job (Planning §11 job 2,
+      'do not auto-confirm without provider proof' — not implemented here).
+    """
+    actor_role = "ADMIN" if "ADMIN" in roles else "OPS"
+    result = expire_held_bookings()
+    write_event("ADMIN_ACTION", "booking", None, actor_user_id=user_id, actor_role=actor_role,
+                request_id=request_id, metadata={"action": "EXPIRE_HELD_BOOKINGS", "job": True,
+                                                 "expired": result["expired"]})
+    write_security_event("ADMIN_ACCESS", user_id=user_id, severity=2,
+                         metadata={"entity": "jobs_hold_expiry", "request_id": request_id})
+    return result
 
 # ---- Vertical Slice 2 payment lifecycle services (DEV mock only) ----
 

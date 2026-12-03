@@ -48,6 +48,7 @@ export default function AdminDashboardShell() {
   const [suspUid, setSuspUid] = useState('')
   const [suspReason, setSuspReason] = useState('')
   const [suspResult, setSuspResult] = useState('')
+  const [jobResult, setJobResult] = useState('')
   const [dResolution, setDResolution] = useState('')
   const [dAction, setDAction] = useState('')
   const [dRefundAmount, setDRefundAmount] = useState('')
@@ -265,6 +266,18 @@ export default function AdminDashboardShell() {
     } catch (e: any) { setSuspResult(`${action} rejected: ${e.message}`); addLog(`User ${action} rejected: ${e.message}`) }
   }
 
+  // R15 job 1 (Planning §11): hold expiry — expire stale HELD bookings past
+  // their hold_expires_at and release their slots. Manual DEV trigger (no
+  // scheduler; recurring execution is R21 infra). Idempotent, audited.
+  async function runHoldExpiryJob() {
+    try {
+      const res: any = await apiPost('/api/v1/internal/jobs/expire-held-bookings', {}, token)
+      const d = res.data || {}
+      setJobResult(`Hold expiry: ${d.expired ?? 0} booking(s) expired, slot(s) released${(d.ids || []).length ? ` (${d.ids.length} id(s))` : ''}`)
+      addLog(`Hold-expiry job: expired ${d.expired ?? 0} — access audited`)
+    } catch (e: any) { setJobResult(`Hold-expiry job rejected: ${e.message}`); addLog(`Hold-expiry job rejected: ${e.message}`) }
+  }
+
   return <>
     <section className="card"><span className="badge warning">Admin / OPS shell</span><h1>Admin Dashboard</h1><p className="muted">Admin users are seeded/created outside public registration. Sensitive access is logged.</p></section>
     <section className="grid"><div className="card"><h2>Login</h2><input value={email} onChange={e=>setEmail(e.target.value)} style={{width:'100%',padding:8}}/><br/><br/><button className="primary" onClick={loginOnly}>Login existing admin</button></div><div className="card"><h2>Audit</h2><button className="primary" onClick={securityEvents} disabled={!token}>Read security events</button> <button onClick={events} disabled={!token}>Event ledger</button> <button onClick={sessions} disabled={!token}>Sessions</button><p className="muted">This access will be logged.</p></div></section>
@@ -460,6 +473,12 @@ export default function AdminDashboardShell() {
       <button onClick={()=>userStatusAction('suspend')} disabled={!token}>Suspend</button>{' '}
       <button onClick={()=>userStatusAction('reactivate')} disabled={!token}>Reactivate</button>
       {suspResult && <p className="muted">{suspResult}</p>}
+    </section>
+    <section className="card"><span className="badge warning">R15 — Background jobs (DEV triggers)</span><h2>Jobs</h2>
+      <p className="muted">Manual OPS/ADMIN triggers for the Planning §11 background jobs (no scheduler in DEV — recurring execution is R21 infrastructure). Each run is idempotent and safe to retry, and audited (ADMIN_ACTION + ADMIN_ACCESS).</p>
+      <p><b>Hold expiry</b> — expire HELD bookings past their <code>hold_expires_at</code> and release their slots (PAYMENT_PENDING bookings are out of scope — separate payment-timeout job).</p>
+      <button onClick={runHoldExpiryJob} disabled={!token}>Expire held bookings</button>
+      {jobResult && <p className="muted">{jobResult}</p>}
     </section>
     {payDetail && <section className="card"><span className="badge info">Redacted drilldown — access audited</span><h2>Payment detail {payDetailFor}</h2>
       {(() => { const pm = payDetail.payment; const bk = payDetail.booking

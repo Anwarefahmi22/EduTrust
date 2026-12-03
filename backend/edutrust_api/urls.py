@@ -42,6 +42,8 @@ urlpatterns = [
     path("notifications/<uuid:notification_id>/read", views.notifications_mark_read),
     # R15: in-app notification dispatch worker trigger (Internal/OPS)
     path("internal/notifications/send-pending", views.internal_notifications_send_pending),
+    # R15 job 1: hold expiry (Planning §11)
+    path("internal/jobs/expire-held-bookings", views.internal_jobs_expire_held_bookings),
     path("sessions/<uuid:session_id>", views.sessions_detail),
     path("sessions/<uuid:session_id>/start", views.sessions_start),
     path("sessions/<uuid:session_id>/complete", views.sessions_complete),
