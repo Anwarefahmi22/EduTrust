@@ -780,21 +780,52 @@ def process_mock_provider_event(payment_id: str, event_type: str, provider_event
 
 
 
-def list_admin_payments(admin_user_id: str, request_id: str | None = None) -> list[dict]:
+# A-50 (High-Fidelity UI Design v1.0) Payment Monitoring screen support:
+# provider/status filters + refund/reconciliation indicators on the list.
+# The raw provider payload stays hidden at list level too — only a presence
+# boolean is exposed (same redaction convention as the R13 detail read; an
+# audited raw-payload read is NOT implemented — 'hidden by default' is the
+# terminal behavior in DEV). Unknown filter values are ignored (no 500 from
+# an enum cast), matching the R13 bookings-list 'ignore unknown' convention.
+_PAYMENT_PROVIDER_VALUES = {"CIB", "EDAHABIA", "CASH_PILOT", "BANK_TRANSFER", "OTHER"}
+_PAYMENT_STATUS_VALUES = {"NOT_STARTED", "INITIATED", "PENDING", "CONFIRMED", "FAILED",
+                          "REFUND_PENDING", "REFUNDED", "PARTIALLY_REFUNDED", "DISPUTED"}
+
+
+def list_admin_payments(admin_user_id: str, params: dict | None = None, request_id: str | None = None) -> list[dict]:
     write_event("ADMIN_ACTION", "payments", None, actor_user_id=admin_user_id, actor_role="ADMIN", request_id=request_id, metadata={"action": "READ_ADMIN_PAYMENTS"})
-    return fetchall(
-        """
+    params = params or {}
+    conds: list[str] = []
+    sql_params: list = []
+    provider = str(params.get("provider") or "").strip()
+    if provider in _PAYMENT_PROVIDER_VALUES:
+        conds.append("p.provider::text=%s")
+        sql_params.append(provider)
+    status = str(params.get("status") or "").strip()
+    if status in _PAYMENT_STATUS_VALUES:
+        conds.append("p.status::text=%s")
+        sql_params.append(status)
+    where = (" WHERE " + " AND ".join(conds)) if conds else ""
+    rows = fetchall(
+        f"""
         SELECT p.id::text, p.booking_id::text, p.provider::text, p.provider_transaction_id, p.amount::text, p.currency, p.status::text,
-               p.initiated_at, p.confirmed_at, p.failed_at, b.status::text AS booking_status,
-               COUNT(ppe.id)::int AS provider_event_count
+               p.initiated_at, p.confirmed_at, p.failed_at, p.refunded_at, b.status::text AS booking_status,
+               COUNT(ppe.id)::int AS provider_event_count,
+               (p.raw_provider_payload IS DISTINCT FROM '{{}}'::jsonb) AS raw_provider_payload_present,
+               (SELECT count(*)::int FROM edutrust.refunds r WHERE r.payment_id=p.id) AS refund_count,
+               (SELECT r2.status::text FROM edutrust.refunds r2 WHERE r2.payment_id=p.id ORDER BY r2.created_at DESC LIMIT 1) AS latest_refund_status,
+               (SELECT COALESCE(bool_or(r3.reconciliation_source IS NOT NULL), false) FROM edutrust.refunds r3 WHERE r3.payment_id=p.id) AS has_reconciliation
         FROM edutrust.payments p
         JOIN edutrust.bookings b ON b.id=p.booking_id
         LEFT JOIN edutrust.payment_provider_events ppe ON ppe.payment_id=p.id
+        {where}
         GROUP BY p.id, b.status
         ORDER BY p.created_at DESC
         LIMIT 100
-        """
+        """,
+        sql_params,
     )
+    return _serialize_row_rows(rows)
 
 
 def list_admin_events(admin_user_id: str, request_id: str | None = None) -> list[dict]:
@@ -862,7 +893,8 @@ def list_admin_bookings(user_id: str, roles: list[str], params: dict, request_id
                s.code AS subject_code, COALESCE(s.name_en, s.name_ar) AS subject_name,
                al.code AS academic_level_code, COALESCE(al.name_fr, al.name_ar) AS academic_level_name,
                p.id::text AS payment_id, p.status::text AS payment_status, p.amount::text AS payment_amount,
-               se.id::text AS session_id, se.status::text AS session_status
+               se.id::text AS session_id, se.status::text AS session_status,
+               d.id::text AS dispute_id, d.status::text AS dispute_status
         FROM edutrust.bookings b
         JOIN edutrust.parent_profiles pp ON pp.id=b.parent_id
         JOIN edutrust.users u ON u.id=pp.user_id
@@ -873,6 +905,8 @@ def list_admin_bookings(user_id: str, roles: list[str], params: dict, request_id
         LEFT JOIN edutrust.payments p
                ON p.id=(SELECT p2.id FROM edutrust.payments p2 WHERE p2.booking_id=b.id ORDER BY p2.created_at DESC LIMIT 1)
         LEFT JOIN edutrust.sessions se ON se.booking_id=b.id
+        LEFT JOIN edutrust.disputes d
+               ON d.id=(SELECT d2.id FROM edutrust.disputes d2 WHERE d2.booking_id=b.id AND d2.status IN ('OPEN','UNDER_REVIEW') ORDER BY d2.created_at DESC LIMIT 1)
         {where}
         ORDER BY b.created_at DESC
         LIMIT {limit + 1}

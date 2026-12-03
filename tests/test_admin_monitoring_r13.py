@@ -274,3 +274,139 @@ def test_payment_detail_refund_summary():
     r = refunds[0]
     assert r["id"] == refund_id and r["refund_type"] == "FULL" and r["status"] == "PROVIDER_PENDING"
     assert r["requested_amount"] == data["payment"]["amount"]
+
+# ---------------------------------------------------------------------------
+# A-49 / A-50 (High-Fidelity UI Design v1.0) admin monitoring screen data:
+#   A-49 Booking Monitoring  -> bookings list carries the active-dispute
+#                               reference (dispute column) + session column.
+#   A-50 Payment Monitoring  -> payments list gains provider/status filters
+#                               + refund/reconciliation indicators; the raw
+#                               provider payload stays hidden (presence
+#                               boolean only), matching the A-50 rule "Raw
+#                               provider payload hidden by default".
+# ---------------------------------------------------------------------------
+
+def get_payments_list(tok: str, **params) -> tuple[int, dict]:
+    client = Client()
+    query = "&".join(f"{k}={v}" for k, v in params.items())
+    res = get_json(client, f"/api/v1/admin/payments?{query}".rstrip("?"), tok)
+    return res.status_code, res.json()
+
+
+def _find(items: list[dict], id: str) -> dict:
+    for item in items:
+        if item["id"] == id:
+            return item
+    raise AssertionError(f"id {id} not in list of {len(items)} rows")
+
+
+def _user_id_from_token(token: str) -> str:
+    import os
+    import jwt
+    payload = jwt.decode(token, os.environ["JWT_SECRET"], algorithms=["HS256"])
+    return payload["sub"]
+
+
+def test_payments_list_indicators_and_redaction():
+    """A-50: indicators present; refund/reconciliation state tracks refunds;
+    raw payload is NEVER serialized (presence boolean only)."""
+    client = Client()
+    roles = seed_roles(client)
+    admin_tok = roles["admin_tok"]
+    _, _, _, _, payment_id, _ = make_confirmed_payment()
+    before_audit = audit_count("READ_ADMIN_PAYMENTS", "payments")
+    code, body = get_payments_list(admin_tok)
+    assert code == 200, body
+    p = _find(body["data"], payment_id)
+    assert p["provider"] == "OTHER" and p["status"] == "CONFIRMED"
+    assert p["refund_count"] == 0 and p["latest_refund_status"] is None
+    assert p["has_reconciliation"] is False
+    assert p["raw_provider_payload_present"] is True  # mock stub payload
+    assert "raw_provider_payload" not in p
+    assert audit_count("READ_ADMIN_PAYMENTS", "payments") == before_audit + 1
+    # refund indicator: create a full refund -> PROVIDER_PENDING
+    from tests.test_refund_booking_transition import create_full_refund_to_provider_pending
+    amount = sql("SELECT amount::text FROM edutrust.payments WHERE id=%s", [payment_id])[0]
+    refund_id = create_full_refund_to_provider_pending(client, admin_tok, payment_id, amount)
+    code, body = get_payments_list(admin_tok)
+    p = _find(body["data"], payment_id)
+    assert p["refund_count"] == 1 and p["latest_refund_status"] == "PROVIDER_PENDING"
+    assert p["has_reconciliation"] is False
+    # manual reconciliation recorded (VS8 reconcile path shape; the v1.3
+    # trigger requires reconciled_by_user_id for MANUAL_RECONCILIATION)
+    with connection.cursor() as cur:
+        cur.execute(
+            "UPDATE edutrust.refunds SET reconciliation_source='MANUAL_RECONCILIATION', "
+            "reconciliation_reference='BANK-REF-R13', reconciled_at=now(), reconciled_by_user_id=%s "
+            "WHERE id=%s", [_user_id_from_token(admin_tok), refund_id])
+    code, body = get_payments_list(admin_tok)
+    p = _find(body["data"], payment_id)
+    assert p["has_reconciliation"] is True
+
+
+def test_payments_list_provider_and_status_filters():
+    """A-50: provider + status filters narrow the table; unknown values are
+    ignored (no 500), consistent with the bookings-list convention."""
+    client = Client()
+    roles = seed_roles(client)
+    admin_tok = roles["admin_tok"]
+    _, _, _, _, paid_id, _ = make_confirmed_payment()
+    # a second, FAILED payment (initiate + mock failure, never confirmed)
+    from tests.test_payment_slice_2 import make_held_booking, initiate
+    t2, pc2, pa2, booking_id = make_held_booking()
+    ptok2 = pa2["access_token"]
+    fail_pay = initiate(pc2, ptok2, booking_id).json()["data"]["payment"]
+    assert post_json(pc2, f"/api/v1/payments/{fail_pay['id']}/mock/fail",
+                     {"provider_event_id": f"evt-{uuid.uuid4()}"}, ptok2).status_code == 200
+    code, body = get_payments_list(admin_tok)
+    assert code == 200
+    all_rows = body["data"]
+    assert _find(all_rows, paid_id)["status"] == "CONFIRMED"
+    assert _find(all_rows, fail_pay["id"])["status"] == "FAILED"
+    # provider filter: mock payments are provider OTHER
+    code, body = get_payments_list(admin_tok, provider="OTHER")
+    assert code == 200 and _find(body["data"], paid_id) and _find(body["data"], fail_pay["id"])
+    code, body = get_payments_list(admin_tok, provider="CIB")
+    assert code == 200 and all(r["provider"] != "OTHER" for r in body["data"])
+    # status filter
+    code, body = get_payments_list(admin_tok, status="CONFIRMED")
+    assert code == 200 and _find(body["data"], paid_id) and all(r["status"] == "CONFIRMED" for r in body["data"])
+    code, body = get_payments_list(admin_tok, status="FAILED")
+    assert code == 200 and _find(body["data"], fail_pay["id"]) and all(r["status"] == "FAILED" for r in body["data"])
+    # combined + unknown values ignored
+    code, body = get_payments_list(admin_tok, provider="OTHER", status="CONFIRMED")
+    assert code == 200 and _find(body["data"], paid_id) and all(r["status"] == "CONFIRMED" for r in body["data"])
+    code, body = get_payments_list(admin_tok, provider="NOT_A_PROVIDER", status="NOPE")
+    assert code == 200 and len(body["data"]) == len(all_rows)
+
+
+def test_bookings_list_dispute_reference():
+    """A-49: booking row exposes the ACTIVE dispute (OPEN/UNDER_REVIEW) for
+    the dispute column; resolved disputes are no longer shown as active."""
+    client = Client()
+    roles = seed_roles(client)
+    admin_tok = roles["admin_tok"]
+    from tests.test_session_slice_3 import create_completed_session
+    teacher, parent_client, parent_auth, booking_id, _, session_id = create_completed_session()
+    ptok = parent_auth["access_token"]
+    from tests.test_dispute_resolve import open_dispute
+    # completed booking, no dispute yet
+    code, body = get_bookings_list(admin_tok)
+    row = _find(body["data"], booking_id)
+    assert row["status"] == "COMPLETED" and row["session_status"] == "COMPLETED"
+    assert row["dispute_id"] is None and row["dispute_status"] is None
+    # open a dispute -> appears as active
+    d = open_dispute(parent_client, ptok, {"session_id": session_id, "category": "OTHER",
+                                           "description": "A-49 dispute column check"})
+    assert d.status_code == 201, d.content
+    dispute_id = d.json()["data"]["dispute"]["id"]
+    code, body = get_bookings_list(admin_tok)
+    row = _find(body["data"], booking_id)
+    assert row["dispute_id"] == dispute_id and row["dispute_status"] == "OPEN"
+    # resolve -> active reference disappears
+    from tests.test_dispute_resolve import resolve
+    r = resolve(client, admin_tok, dispute_id, {"resolution": "Resolved for A-49 test.", "action": "NO_ACTION"})
+    assert r.status_code == 200, r.content
+    code, body = get_bookings_list(admin_tok)
+    row = _find(body["data"], booking_id)
+    assert row["dispute_id"] is None and row["dispute_status"] is None

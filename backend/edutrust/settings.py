@@ -21,7 +21,11 @@ REAL_PAYMENT_ENABLED = os.getenv("REAL_PAYMENT_ENABLED", "false").lower() == "tr
 REAL_PAYOUT_ENABLED = os.getenv("REAL_PAYOUT_ENABLED", "false").lower() == "true"
 BOOKING_HOLD_DURATION_SECONDS = int(os.getenv("BOOKING_HOLD_DURATION_SECONDS", "600"))
 
-ALLOWED_HOSTS = [h.strip() for h in os.getenv("ALLOWED_HOSTS", "localhost,127.0.0.1,0.0.0.0").split(",") if h.strip()]
+# The sandbox live preview exposes each port at https://{port}-{sandboxId}.e2b.app.
+# The wildcard keeps the backend's own preview origin accepted (the frontend
+# proxies /api to the backend in-sandbox, so this is not required for the
+# primary dashboard preview, but it makes a direct API preview load too).
+ALLOWED_HOSTS = [h.strip() for h in os.getenv("ALLOWED_HOSTS", "localhost,127.0.0.1,0.0.0.0,*.e2b.app").split(",") if h.strip()]
 
 INSTALLED_APPS = [
     "django.contrib.auth",

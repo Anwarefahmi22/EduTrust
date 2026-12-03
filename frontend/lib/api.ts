@@ -1,4 +1,7 @@
-export const API_BASE_URL = process.env.NEXT_PUBLIC_API_BASE_URL || 'http://localhost:8000'
+// Relative by default (same-origin; the Next.js dev/prod server proxies
+// /api/* to the backend via rewrites in next.config.mjs). Set
+// NEXT_PUBLIC_API_BASE_URL to a full origin only for a separate backend host.
+export const API_BASE_URL = process.env.NEXT_PUBLIC_API_BASE_URL ?? ''
 
 export type ApiEnvelope<T> = { data: T; request_id?: string }
 export type ApiError = { error: { code: string; message: string; request_id?: string; details?: Record<string, unknown> } }

@@ -60,8 +60,16 @@ EOF
 ```bash
 cd frontend
 npm install
-NEXT_PUBLIC_API_BASE_URL=http://localhost:8000 npm run dev     # http://localhost:3000
+npm run dev          # http://localhost:3000  (proxies /api/* to the backend)
 ```
+
+**API routing (preview-correct):** the browser talks to the *same origin* and the
+Next.js server proxies `/api/*` to the backend (see `frontend/next.config.mjs` →
+`rewrites`). `NEXT_PUBLIC_API_BASE_URL` defaults to empty (relative); the proxy target
+defaults to `http://localhost:8000` and can be overridden with
+`BACKEND_PROXY_TARGET=http://host:port`. Set `NEXT_PUBLIC_API_BASE_URL` to a full origin
+only when running the frontend against a separate backend host. The backend's default
+`ALLOWED_HOSTS` includes `*.e2b.app` so the sandbox live-preview origin is accepted.
 
 Screens: `/parent` (parent journey dashboard), `/teacher` (teacher dashboard),
 `/admin` (admin/OPS dashboard). Production build: `npm run build`
@@ -107,7 +115,7 @@ Screens: `/parent` (parent journey dashboard), `/teacher` (teacher dashboard),
 ## 6. Verification matrix (all green at `22cfe88`)
 
 ```bash
-./scripts/run_backend_tests.sh                 # 317 passed (0 failed, 0 skipped)
+./scripts/run_backend_tests.sh                 # 320 passed (0 failed, 0 skipped)  [A-49/A-50: +3]
 python tests/e2e_product_flow.py               # 71/71  — full parent journey
 python tests/e2e_refund_lifecycle.py           # VS8 refund lifecycle
 python tests/e2e_dispute_resolution.py         # VS9 dispute resolution

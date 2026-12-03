@@ -218,12 +218,20 @@ def payments_mock_fail(request, payment_id: str):
 @require_roles("ADMIN")
 def admin_payments(request):
     from .services import list_admin_payments
-    return Response({"data": list_admin_payments(request.user.id, request_id=getattr(request, "request_id", None)), "request_id": getattr(request, "request_id", None)})
+    # A-50 Payment Monitoring: provider/status filters + refund/reconciliation
+    # indicators (indicators computed in services; raw payload never exposed).
+    return Response({"data": list_admin_payments(request.user.id, request.query_params, request_id=getattr(request, "request_id", None)), "request_id": getattr(request, "request_id", None)})
 
 
 # ---- R13 (VS10 plan candidate F3) Admin monitoring completion ----
 # Architecture API 21.2: GET /admin/bookings (SUPPORT/OPS/ADMIN) and the
 # redacted GET /admin/payments/:id (OPS/ADMIN). Reads only; audited in services.
+# These three reads back the approved A-49 (Booking Monitoring) and A-50
+# (Payment Monitoring) admin screens (High-Fidelity UI Design v1.0): the
+# bookings list exposes the active-dispute reference (A-49 dispute column),
+# the payments list carries provider/status filters + refund/reconciliation
+# indicators (A-50), and the payment detail is the audited redacted drilldown
+# for both screens.
 
 @api_view(["GET"])
 @require_roles("SUPPORT", "OPS", "ADMIN")

@@ -3,7 +3,7 @@ import { useState } from 'react'
 import { apiGet, apiPost } from '../../lib/api'
 
 export default function AdminDashboardShell() {
-  const [email, setEmail] = useState(`admin-${Date.now()}@example.com`)
+  const [email, setEmail] = useState('admin-dev@example.com')
   const [password] = useState('StrongPassword123!')
   const [token, setToken] = useState('')
   const [log, setLog] = useState<string[]>([])
@@ -33,6 +33,17 @@ export default function AdminDashboardShell() {
   const [refundResult, setRefundResult] = useState('')
   const [adminDisputes, setAdminDisputes] = useState<any[]>([])
   const [dStatusFilter, setDStatusFilter] = useState('')
+  // A-49 / A-50 (High-Fidelity UI Design v1.0) admin monitoring screens
+  const [bmStatus, setBmStatus] = useState('')
+  const [bmRows, setBmRows] = useState<any[]>([])
+  const [bmMeta, setBmMeta] = useState('')
+  const [pmProvider, setPmProvider] = useState('')
+  const [pmStatus, setPmStatus] = useState('')
+  const [pmRows, setPmRows] = useState<any[]>([])
+  const [pmMeta, setPmMeta] = useState('')
+  const [payDetail, setPayDetail] = useState<any | null>(null)
+  const [payDetailFor, setPayDetailFor] = useState('')
+  const [payDetailError, setPayDetailError] = useState('')
   const [dResolution, setDResolution] = useState('')
   const [dAction, setDAction] = useState('')
   const [dRefundAmount, setDRefundAmount] = useState('')
@@ -41,7 +52,6 @@ export default function AdminDashboardShell() {
   const addLog = (m: string) => setLog((l) => [m, ...l].slice(0, 12))
   async function loginOnly() { const res:any=await apiPost('/api/v1/auth/login',{identifier:email,password}); setToken(res.data.access_token); addLog('Admin logged in') }
   async function securityEvents() { const res:any=await apiGet('/api/v1/admin/security-events',token); addLog(`Security events ${res.data.count}`) }
-  async function payments() { const res:any=await apiGet('/api/v1/admin/payments',token); addLog(`Payments ${res.data.length}`) }
   async function events() { const res:any=await apiGet('/api/v1/admin/events',token); addLog(`Event ledger ${res.data.length}`) }
   async function sessions() { const res:any=await apiGet('/api/v1/sessions',token); addLog(`Operational sessions ${res.data.length}`) }
   async function operationalReviews() {
@@ -178,9 +188,53 @@ export default function AdminDashboardShell() {
     } catch (e: any) { setDResolveResult(`Resolve rejected: ${e.message}`); addLog(`Dispute resolve rejected: ${e.message}`) }
   }
 
+  // A-49 Booking Monitoring: filterable table (status), booking/payment/session/
+  // dispute columns + status badges. Sensitive drilldown (payment detail) is audited.
+  async function loadBookingMonitoring() {
+    const qs = bmStatus ? `?status=${encodeURIComponent(bmStatus)}` : ''
+    try {
+      const res: any = await apiGet(`/api/v1/admin/bookings${qs}`, token)
+      setBmRows(res.data || [])
+      const p = res.pagination || {}
+      setBmMeta(`${res.data?.length || 0} shown · keyset pagination${p.has_more ? ' (has_more)' : ''} — access audited`)
+      addLog(`Booking monitoring loaded (${res.data?.length || 0}) — access audited`)
+    } catch (e: any) { setBmMeta(`load failed: ${e.message}`); addLog(`Booking monitoring failed: ${e.message}`) }
+  }
+  // A-50 Payment Monitoring: payments table + provider/status filters +
+  // refund/reconciliation indicators. Raw provider payload hidden by default.
+  async function loadPaymentMonitoring() {
+    const parts: string[] = []
+    if (pmProvider) parts.push(`provider=${encodeURIComponent(pmProvider)}`)
+    if (pmStatus) parts.push(`status=${encodeURIComponent(pmStatus)}`)
+    const qs = parts.length ? `?${parts.join('&')}` : ''
+    try {
+      const res: any = await apiGet(`/api/v1/admin/payments${qs}`, token)
+      setPmRows(res.data || [])
+      setPmMeta(`${res.data?.length || 0} shown (cap 100) — access audited`)
+      addLog(`Payment monitoring loaded (${res.data?.length || 0}) — access audited`)
+    } catch (e: any) { setPmMeta(`load failed: ${e.message}`); addLog(`Payment monitoring failed: ${e.message}`) }
+  }
+  // Sensitive redacted drilldown for both monitoring screens (GET /admin/payments/:id,
+  // OPS/ADMIN, audited; raw provider payload is never returned).
+  async function openPaymentDetail(paymentId: string, label: string) {
+    setPayDetail(null); setPayDetailError('')
+    try {
+      const res: any = await apiGet(`/api/v1/admin/payments/${paymentId}`, token)
+      setPayDetail(res.data)
+      setPayDetailFor(label || paymentId)
+      addLog(`Payment detail opened (${label || paymentId.slice(0, 8)}) — access audited, payload redacted`)
+    } catch (e: any) { setPayDetailError(e.message); addLog(`Payment detail failed: ${e.message}`) }
+  }
+  const badgeFor = (s: string | null | undefined) => {
+    if (!s) return <span className="muted">—</span>
+    const ok = ['CONFIRMED', 'BOOKED', 'COMPLETED', 'RESOLVED', 'SUCCEEDED', 'VISIBLE', 'PRESENT'].includes(s)
+    const bad = ['FAILED', 'CANCELLED', 'EXPIRED', 'REJECTED', 'REFUND_PENDING', 'NO_SHOW_STUDENT', 'NO_SHOW_TEACHER', 'FLAGGED', 'HIDDEN'].includes(s)
+    return <span className={`badge ${ok ? 'success' : bad ? 'danger' : 'info'}`}>{s}</span>
+  }
+
   return <>
     <section className="card"><span className="badge warning">Admin / OPS shell</span><h1>Admin Dashboard</h1><p className="muted">Admin users are seeded/created outside public registration. Sensitive access is logged.</p></section>
-    <section className="grid"><div className="card"><h2>Login</h2><input value={email} onChange={e=>setEmail(e.target.value)} style={{width:'100%',padding:8}}/><br/><br/><button className="primary" onClick={loginOnly}>Login existing admin</button></div><div className="card"><h2>Audit</h2><button className="primary" onClick={securityEvents} disabled={!token}>Read security events</button> <button onClick={payments} disabled={!token}>Payments</button> <button onClick={events} disabled={!token}>Event ledger</button> <button onClick={sessions} disabled={!token}>Sessions</button><p className="muted">This access will be logged.</p></div></section>
+    <section className="grid"><div className="card"><h2>Login</h2><input value={email} onChange={e=>setEmail(e.target.value)} style={{width:'100%',padding:8}}/><br/><br/><button className="primary" onClick={loginOnly}>Login existing admin</button></div><div className="card"><h2>Audit</h2><button className="primary" onClick={securityEvents} disabled={!token}>Read security events</button> <button onClick={events} disabled={!token}>Event ledger</button> <button onClick={sessions} disabled={!token}>Sessions</button><p className="muted">This access will be logged.</p></div></section>
     <section className="card"><span className="badge warning">VS4 — Operational review &amp; dispute</span><h2>VS4 · Operational Views</h2>
       <button className="primary" onClick={operationalReviews} disabled={!token}>Review list</button>
       <button onClick={operationalDisputes} disabled={!token}>Dispute list</button>
@@ -306,6 +360,74 @@ export default function AdminDashboardShell() {
       {dResolveResult && <p className="muted">{dResolveResult}</p>}
       <p className="muted">OPS/ADMIN only (SAFETY disputes and full refund after a completed session require ADMIN). Refund actions are two-step: this creates the refund REQUESTED; approval with allocation happens in the Refunds section above. REJECTED/CANCELLED outcomes and account actions are not part of VS9 (deferred). All actions audited (ADMIN_ACTION + DISPUTE_RESOLVED); list reads audited.</p>
     </section>
+    <section className="card"><span className="badge warning">A-49 — Booking Monitoring</span><h2>Booking Monitoring</h2>
+      <p className="muted">Filterable monitoring table (booking / payment / session / dispute). The dispute column shows the ACTIVE dispute only (OPEN / UNDER_REVIEW).</p>
+      <select value={bmStatus} onChange={e=>setBmStatus(e.target.value)} style={{padding:4}}>
+        <option value="">all statuses</option>
+        {['HELD', 'PAYMENT_PENDING', 'BOOKED', 'COMPLETED', 'CANCELLED', 'DISPUTED', 'REFUNDED', 'EXPIRED'].map(s=><option key={s} value={s}>{s}</option>)}
+      </select>{' '}
+      <button className="primary" onClick={loadBookingMonitoring} disabled={!token}>Load bookings</button>
+      {bmMeta && <p className="muted">{bmMeta}</p>}
+      {bmRows.length > 0 && <div className="tablewrap"><table className="mono">
+        <thead><tr>{['Booking #', 'Status', 'Parent', 'Student', 'Teacher', 'Subject', 'Payment', 'Session', 'Dispute', ''].map(h=><th key={h}>{h}</th>)}</tr></thead>
+        <tbody>{bmRows.map((b: any) => <tr key={b.id}>
+          <td className="id">{b.booking_number || b.id}</td>
+          <td>{badgeFor(b.status)}</td>
+          <td>{b.parent_display_name || '—'}</td>
+          <td>{b.student_display_name || '—'}</td>
+          <td>{b.teacher_public_name || '—'}</td>
+          <td>{b.subject_name || b.subject_code || '—'}</td>
+          <td>{b.payment_id ? <>{badgeFor(b.payment_status)} {b.payment_amount ? `${b.payment_amount} ${b.currency || ''}` : ''}</> : <span className="muted">no payment</span>}</td>
+          <td>{badgeFor(b.session_status)}</td>
+          <td>{b.dispute_id ? badgeFor(b.dispute_status) : <span className="muted">—</span>}</td>
+          <td>{b.payment_id && <a href="#" onClick={(e) => { e.preventDefault(); openPaymentDetail(b.payment_id, b.booking_number || b.id) }}>detail</a>}</td>
+        </tr>)}</tbody>
+      </table></div>}
+      <p className="muted">List read is audited (ADMIN_ACTION + ADMIN_ACCESS). The payment detail drilldown is the sensitive, audited read — raw provider payload is never exposed.</p>
+    </section>
+    <section className="card"><span className="badge warning">A-50 — Payment Monitoring</span><h2>Payment Monitoring</h2>
+      <p className="muted">Payments table with provider/status filters and refund / reconciliation indicators. Raw provider payload hidden by default (presence boolean only).</p>
+      <select value={pmProvider} onChange={e=>setPmProvider(e.target.value)} style={{padding:4}}>
+        <option value="">all providers</option>
+        {['CIB', 'EDAHABIA', 'CASH_PILOT', 'BANK_TRANSFER', 'OTHER'].map(s=><option key={s} value={s}>{s}</option>)}
+      </select>{' '}
+      <select value={pmStatus} onChange={e=>setPmStatus(e.target.value)} style={{padding:4}}>
+        <option value="">all statuses</option>
+        {['NOT_STARTED', 'INITIATED', 'PENDING', 'CONFIRMED', 'FAILED', 'REFUND_PENDING', 'REFUNDED', 'PARTIALLY_REFUNDED', 'DISPUTED'].map(s=><option key={s} value={s}>{s}</option>)}
+      </select>{' '}
+      <button className="primary" onClick={loadPaymentMonitoring} disabled={!token}>Load payments</button>
+      {pmMeta && <p className="muted">{pmMeta}</p>}
+      {pmRows.length > 0 && <div className="tablewrap"><table className="mono">
+        <thead><tr>{['Payment', 'Provider', 'Amount', 'Status', 'Booking', 'Refunds', 'Reconciliation', 'Provider payload', ''].map(h=><th key={h}>{h}</th>)}</tr></thead>
+        <tbody>{pmRows.map((p: any) => <tr key={p.id}>
+          <td className="id">{p.id.slice(0, 8)}…</td>
+          <td>{p.provider}</td>
+          <td>{p.amount} {p.currency}</td>
+          <td>{badgeFor(p.status)}</td>
+          <td>{badgeFor(p.booking_status)}</td>
+          <td>{p.refund_count ? `${p.refund_count} · ${p.latest_refund_status}` : <span className="muted">—</span>}</td>
+          <td>{p.has_reconciliation ? <span className="badge success">reconciled</span> : <span className="muted">—</span>}</td>
+          <td>{p.raw_provider_payload_present ? <span className="badge info">present (redacted)</span> : <span className="muted">none</span>}</td>
+          <td><a href="#" onClick={(e) => { e.preventDefault(); openPaymentDetail(p.id, `payment ${p.id.slice(0, 8)}…`) }}>detail</a></td>
+        </tr>)}</tbody>
+      </table></div>}
+      <p className="muted">List read is audited (ADMIN_ACTION). Sensitive drilldown (redacted payment detail) is OPS/ADMIN and audited (ADMIN_ACTION + ADMIN_ACCESS).</p>
+    </section>
+    {payDetail && <section className="card"><span className="badge info">Redacted drilldown — access audited</span><h2>Payment detail {payDetailFor}</h2>
+      {(() => { const pm = payDetail.payment; const bk = payDetail.booking
+        return <div>
+          <p>Payment: <b>{pm.status}</b> · {pm.amount} {pm.currency} · provider {pm.provider} · initiated {String(pm.initiated_at).slice(0, 16)}{pm.confirmed_at ? ` · confirmed ${String(pm.confirmed_at).slice(11, 16)}` : ''}{pm.failed_at ? ` · failed ${String(pm.failed_at).slice(11, 16)}` : ''}{pm.refunded_at ? ` · refunded ${String(pm.refunded_at).slice(11, 16)}` : ''}{pm.provider_fee_amount ? ` · fee ${pm.provider_fee_amount}` : ''}</p>
+          <p className="muted">Booking {bk.booking_number} · {bk.status} · {bk.teacher_public_name} / {bk.student_display_name} · {bk.subject_name} ({bk.academic_level_name})</p>
+          <p className="muted">Raw provider payload: {pm.raw_provider_payload_present ? 'present — NOT returned (redacted by default)' : 'none'}</p>
+          <h3>Refunds</h3>
+          <ul>{(payDetail.refunds || []).length ? (payDetail.refunds as any[]).map((r: any) => <li key={r.id}>{r.refund_type} · <b>{r.status}</b> · requested {r.requested_amount}{r.approved_amount ? ` → approved ${r.approved_amount}` : ''} {r.currency}</li>) : <li className="muted">none</li>}</ul>
+          <h3>Provider events</h3>
+          <ul>{(payDetail.provider_events || []).length ? (payDetail.provider_events as any[]).map((e: any) => <li key={e.id}>{e.event_type} · {e.status} · {e.amount} {e.currency} · {String(e.received_at).slice(0, 16)}{e.normalized_payload_present ? ' · normalized payload present (redacted)' : ''}</li>) : <li className="muted">none</li>}</ul>
+          <p className="muted">The raw provider payload and normalized event payloads are never returned at any role — presence booleans only. This read is audited (ADMIN_ACTION READ_PAYMENT_DETAIL + ADMIN_ACCESS).</p>
+        </div>
+      })()}
+    </section>}
+    {payDetailError && <section className="card"><span className="badge danger">Detail error</span><p>{payDetailError}</p></section>}
     <section className="card"><h2>Activity</h2>{log.map((l,i)=><p key={i}>{l}</p>)}</section>
   </>
 }
