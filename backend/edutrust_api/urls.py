@@ -38,6 +38,8 @@ urlpatterns = [
     path("payments/<uuid:payment_id>/mock/fail", views.payments_mock_fail),
 
     path("sessions", views.sessions_list),
+    path("notifications", views.notifications_list),
+    path("notifications/<uuid:notification_id>/read", views.notifications_mark_read),
     path("sessions/<uuid:session_id>", views.sessions_detail),
     path("sessions/<uuid:session_id>/start", views.sessions_start),
     path("sessions/<uuid:session_id>/complete", views.sessions_complete),

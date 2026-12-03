@@ -107,7 +107,7 @@ Screens: `/parent` (parent journey dashboard), `/teacher` (teacher dashboard),
 ## 6. Verification matrix (all green at `22cfe88`)
 
 ```bash
-./scripts/run_backend_tests.sh                 # 302 passed (0 failed, 0 skipped)
+./scripts/run_backend_tests.sh                 # 307 passed (0 failed, 0 skipped)
 python tests/e2e_product_flow.py               # 67/67  — full parent journey
 python tests/e2e_refund_lifecycle.py           # VS8 refund lifecycle
 python tests/e2e_dispute_resolution.py         # VS9 dispute resolution

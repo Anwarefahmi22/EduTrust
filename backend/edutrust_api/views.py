@@ -239,6 +239,22 @@ def admin_payment_detail(request, payment_id: str):
     from .services import get_admin_payment_detail
     return Response({"data": get_admin_payment_detail(request.user.id, request.user.roles, payment_id, request_id=getattr(request, "request_id", None)), "request_id": getattr(request, "request_id", None)})
 
+
+# ---- R12 (VS10 plan candidate F2) In-app notification core ----
+# Architecture API 20.4: GET /notifications (own) + POST /notifications/:id/read (own).
+
+@api_view(["GET"])
+def notifications_list(request):
+    from .services import list_own_notifications
+    result = list_own_notifications(request.user.id, request.query_params, request_id=getattr(request, "request_id", None))
+    return Response({"data": result["data"], "pagination": result["pagination"], "request_id": getattr(request, "request_id", None)})
+
+
+@api_view(["POST"])
+def notifications_mark_read(request, notification_id: str):
+    from .services import mark_notification_read
+    return Response({"data": mark_notification_read(request.user.id, notification_id, request_id=getattr(request, "request_id", None)), "request_id": getattr(request, "request_id", None)})
+
 @api_view(["GET"])
 @require_roles("ADMIN")
 def admin_events(request):

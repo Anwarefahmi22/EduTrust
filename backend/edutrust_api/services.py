@@ -954,6 +954,172 @@ def get_admin_payment_detail(user_id: str, roles: list[str], payment_id: str, re
         "provider_events": _serialize_row_rows(events),
     }
 
+
+# ---- R12 (VS10 plan candidate F2) In-app notification core ----
+#
+# Authority: API Architecture v1.0 section 20 (notifications table = source
+# of truth; endpoints GET /notifications + POST /notifications/:id/read;
+# creation "should usually occur in the same transaction as the business
+# event"); UX Flows v1.1 Patch section 16 'Updated Notification Requirements'
+# (approved recipient + message set):
+#   REFUND_REJECTED   -> Parent                       'Refund request rejected'
+#   REFUND_CANCELLED  -> Parent                       'Refund process cancelled'
+#   PAYOUT_FAILED or payout failure metadata -> Teacher + OPS/Admin
+#                                            'Payout failed; support/ops reviewing'
+#   TEACHER_VERIFIED  -> Teacher                      'Verification approved'
+#   TEACHER_REJECTED  -> Teacher                      'Verification rejected'
+#
+# Documented constraints (reported, not decided):
+# - notifications.event_type is the event_type ENUM; REFUND_REJECTED /
+#   REFUND_CANCELLED / payout-failure are NOT enum members and no new enum
+#   value is authorized -> those rows store event_type NULL (title/body +
+#   entity_type/entity_id identify them). TEACHER_VERIFIED / TEACHER_REJECTED
+#   are enum members and are stored as such.
+# - Rows are created with channel IN_APP and status PENDING (schema
+#   default) inside the business transaction. PENDING -> SENT/DELIVERED/
+#   FAILED is NotificationWorker (R15/R16) / channel-policy (OPS-POL-009,
+#   OPEN; in-app-only is the non-production behavior) territory — not
+#   implemented here. No external-channel rows are ever created.
+# - The other section 20.2 events (booking confirmed/cancelled, session
+#   approaching/completed, report available, payment confirmed/failed,
+#   review requested, dispute update) have no itemized recipient+message
+#   approval -> NOT created (owner lock, see slice report).
+
+_IN_APP_COPY = {
+    "REFUND_REJECTED": "Refund request rejected",
+    "REFUND_CANCELLED": "Refund process cancelled",
+    "TEACHER_VERIFIED": "Verification approved",
+    "TEACHER_REJECTED": "Verification rejected",
+    "PAYOUT_FAILED": "Payout failed; support/ops reviewing",
+}
+
+_EVENT_TYPE_ENUM_VALUES = frozenset({
+    "USER_REGISTERED", "USER_LOGIN", "STUDENT_PROFILE_CREATED", "STUDENT_PROFILE_UPDATED",
+    "TEACHER_PROFILE_CREATED", "TEACHER_PROFILE_UPDATED", "TEACHER_VERIFICATION_SUBMITTED",
+    "TEACHER_VERIFIED", "TEACHER_REJECTED", "SLOT_CREATED", "SLOT_UPDATED", "SLOT_BLOCKED",
+    "BOOKING_CREATED", "BOOKING_HELD", "BOOKING_CONFIRMED", "BOOKING_CANCELLED",
+    "PAYMENT_INITIATED", "PAYMENT_CONFIRMED", "PAYMENT_FAILED", "PAYMENT_REFUNDED",
+    "SESSION_STARTED", "SESSION_COMPLETED", "SESSION_NO_SHOW", "REPORT_CREATED",
+    "REVIEW_CREATED", "DISPUTE_OPENED", "DISPUTE_RESOLVED", "REFUND_ISSUED",
+    "PAYOUT_ELIGIBLE", "PAYOUT_PROCESSED", "ADMIN_ACTION", "SECURITY_EVENT",
+})
+
+
+def _notify_in_app(user_id: str, event_key: str, entity_type: str, entity_id: str) -> None:
+    """Insert one IN_APP notification (title/body = approved UX copy).
+    Called inside the caller's business transaction (Architecture 20.4)."""
+    copy = _IN_APP_COPY[event_key]
+    event_type = event_key if event_key in _EVENT_TYPE_ENUM_VALUES else None
+    execute(
+        """
+        INSERT INTO edutrust.notifications (user_id, channel, event_type, entity_type, entity_id, title, body, status)
+        VALUES (%s, 'IN_APP', %s::edutrust.event_type, %s, %s, %s, %s, 'PENDING')
+        """,
+        [user_id, event_type, entity_type, entity_id, copy, copy],
+    )
+
+
+def _notify_refund_close(event_key: str, refund_id: str) -> None:
+    row = fetchone(
+        """
+        SELECT pp.user_id::text
+        FROM edutrust.refunds r
+        JOIN edutrust.bookings b ON b.id=r.booking_id
+        JOIN edutrust.parent_profiles pp ON pp.id=b.parent_id
+        WHERE r.id=%s
+        """,
+        [refund_id],
+    )
+    if row:
+        _notify_in_app(row["user_id"], event_key, "refund", refund_id)
+
+
+def _notify_payout_failed(payout_id: str) -> None:
+    """UX Patch 16: 'PAYOUT_FAILED or payout failure metadata' -> Teacher +
+    OPS/Admin (the implemented failure path writes ADMIN_ACTION with
+    action=PAYOUT_PROCESS_FAILED — the 'payout failure metadata' clause)."""
+    rows = fetchall(
+        """
+        SELECT u.id::text AS uid
+        FROM edutrust.payouts p
+        JOIN edutrust.teacher_profiles tp ON tp.id=p.teacher_id
+        JOIN edutrust.users u ON u.id=tp.user_id
+        WHERE p.id=%s
+        UNION
+        SELECT ur.user_id::text FROM edutrust.user_roles ur WHERE ur.role IN ('OPS','ADMIN')
+        """,
+        [payout_id],
+    )
+    for r in rows:
+        _notify_in_app(r["uid"], "PAYOUT_FAILED", "payout", payout_id)
+
+
+def _notify_teacher_verification(event_key: str, teacher_profile_id: str, verification_id: str) -> None:
+    row = fetchone("SELECT user_id::text FROM edutrust.teacher_profiles WHERE id=%s", [teacher_profile_id])
+    if row:
+        _notify_in_app(row["user_id"], event_key, "teacher_verification", verification_id)
+
+
+def list_own_notifications(user_id: str, params: dict, request_id: str | None = None) -> dict:
+    """GET /notifications (Architecture 20.4): the authenticated user's own
+    in-app notifications, newest first, keyset pagination (same convention
+    as the other lists). No audit event (user self-service read)."""
+    try:
+        limit = max(1, min(int(params.get("limit") or 20), 100))
+    except (TypeError, ValueError):
+        limit = 20
+    cursor = str(params.get("cursor") or "").strip()
+    conds = ["n.user_id=%s"]
+    sql_params: list = [user_id]
+    if cursor:
+        conds.append("n.created_at < (SELECT created_at FROM edutrust.notifications WHERE id=%s)")
+        sql_params.append(cursor)
+    rows = fetchall(
+        f"""
+        SELECT n.id::text, n.event_type::text, n.entity_type, n.entity_id::text, n.title, n.body,
+               n.status::text, n.read_at, n.created_at
+        FROM edutrust.notifications n
+        WHERE {' AND '.join(conds)}
+        ORDER BY n.created_at DESC
+        LIMIT {limit + 1}
+        """,
+        sql_params,
+    )
+    has_more = len(rows) > limit
+    items = _serialize_row_rows(rows[:limit])
+    return {
+        "data": items,
+        "pagination": {"limit": limit, "next_cursor": items[-1]["id"] if has_more else None, "has_more": has_more},
+    }
+
+
+def mark_notification_read(user_id: str, notification_id: str, request_id: str | None = None) -> dict:
+    """POST /notifications/:id/read (Architecture 20.4): mark OWN
+    notification READ (status + read_at). Foreign/unknown ids -> 404
+    (ownership isolation, same convention as other own-resource reads).
+    Re-reading an already-READ notification is a no-op (idempotent)."""
+    with tx():
+        row = fetchone(
+            "SELECT id::text, status::text, read_at FROM edutrust.notifications WHERE id=%s AND user_id=%s FOR UPDATE",
+            [notification_id, user_id],
+        )
+        if not row:
+            raise ApiError("RESOURCE_NOT_FOUND", "Notification not found.", 404)
+        if row["status"] != "READ":
+            execute(
+                "UPDATE edutrust.notifications SET status='READ', read_at=COALESCE(read_at, now()), updated_at=now() WHERE id=%s",
+                [notification_id],
+            )
+    n = fetchone(
+        """
+        SELECT n.id::text, n.event_type::text, n.entity_type, n.entity_id::text, n.title, n.body,
+               n.status::text, n.read_at, n.created_at
+        FROM edutrust.notifications n WHERE n.id=%s
+        """,
+        [notification_id],
+    )
+    return {"notification": _serialize_row_rows([n])[0]}
+
 # ---- Vertical Slice 3 session execution / report services ----
 
 def _session_access_row(session_id: str) -> dict:
@@ -1766,6 +1932,8 @@ def create_and_process_payout(user_id: str, roles: list[str], data: dict, idempo
                 actor_user_id=user_id, actor_role=actor_role, request_id=request_id,
                 metadata={"action": "PAYOUT_PROCESS_FAILED", "dev_mock": True, "reason": "mock_failure_forced"},
             )
+            # R12 (UX Patch 16): teacher + OPS/Admin notified in-app (same tx).
+            _notify_payout_failed(payout["id"])
         response = {
             "payout": _serialize_row(payout),
             "items": _serialize_row_rows(
@@ -2248,6 +2416,8 @@ def review_verification(user_id: str, roles: list[str], teacher_id: str, verific
                     metadata={"verification_type": row["verification_type"], "reviewer_note": note, "rejection_reason": reason.strip() if decision == "REJECTED" else None})
         write_event("ADMIN_ACTION", "teacher_verification", verification_id, actor_user_id=user_id, actor_role=actor_role, request_id=request_id,
                     metadata={"action": "VERIFICATION_APPROVED" if decision == "APPROVED" else "VERIFICATION_REJECTED", "verification_type": row["verification_type"]})
+        # R12 (UX Patch 16): the teacher is notified in-app (same tx).
+        _notify_teacher_verification(event, teacher_id, verification_id)
     result = _verification_with_documents(verification_id)
     status = fetchone("SELECT verification_status::text FROM edutrust.teacher_profiles WHERE id=%s", [teacher_id])["verification_status"]
     return {"verification": result, "profile_verification_status": status}
@@ -2711,6 +2881,8 @@ def _refund_close_simple(user_id: str, roles: list[str], refund_id: str, data: d
                     request_id=request_id, metadata={metadata_key: reason})
         write_event("ADMIN_ACTION", "refund", refund_id, actor_user_id=user_id, actor_role=actor_role,
                     request_id=request_id, metadata={"action": action, "refund_status": to_status})
+        # R12 (UX Patch 16): affected parent notified in-app (same tx).
+        _notify_refund_close(event_type, refund_id)
         response = {"refund": _refund_detail(refund_id), "payment_status": payment_status}
         _idempotency_complete(scope, user_id, idempotency_key, 200, response, "refund", refund_id)
     return response
