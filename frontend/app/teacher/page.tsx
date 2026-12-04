@@ -1,6 +1,6 @@
 'use client'
 import { useState } from 'react'
-import { apiGet, apiPatch, apiPost } from '../../lib/api'
+import { apiGet, apiPatch, apiPost, apiRequest } from '../../lib/api'
 
 export default function TeacherDashboardShell() {
   const [email, setEmail] = useState(`teacher-${Date.now()}@example.com`)
@@ -23,6 +23,20 @@ export default function TeacherDashboardShell() {
   const [verifResult, setVerifResult] = useState('')
   const [notifications, setNotifications] = useState<any[]>([])
   const [notifFilter, setNotifFilter] = useState('')
+  // Frontend Flow Audit — teacher supply side: taxonomy picker, R9 rules,
+  // slots table, bookings/sessions tables, session + report view.
+  const [taxonomy, setTaxonomy] = useState<{ subjects: any[]; academic_levels: any[] }>({ subjects: [], academic_levels: [] })
+  const [myRules, setMyRules] = useState<any[]>([])
+  const [ruleForm, setRuleForm] = useState<any>({ day_of_week: '1', start_time: '14:00', end_time: '16:00', mode: 'ONLINE', timezone: 'Africa/Algiers', effective_from: '', effective_to: '', slot_duration_minutes: '60' })
+  const [ruleEditId, setRuleEditId] = useState('')
+  const [ruleResult, setRuleResult] = useState('')
+  const [mySlots, setMySlots] = useState<any[]>([])
+  const [mySubjects, setMySubjects] = useState<any[]>([])
+  const [bookingsRows, setBookingsRows] = useState<any[]>([])
+  const [sessionsRows, setSessionsRows] = useState<any[]>([])
+  const [tSessionId, setTSessionId] = useState('')
+  const [tSessionDetail, setTSessionDetail] = useState<any | null>(null)
+  const [tReportDetail, setTReportDetail] = useState<any | null>(null)
   // R14 — teacher report correction (PATCH /sessions/:id/report)
   const [repSessionId, setRepSessionId] = useState('')
   const [rep, setRep] = useState<any | null>(null)
@@ -48,8 +62,8 @@ export default function TeacherDashboardShell() {
   async function updateProfile() { const res:any=await apiPatch('/api/v1/teachers/me',{ bio:'Mathematics tutor', teaching_modes:['ONLINE']}, token); addLog(`Profile ${res.data.public_name}`) }
   async function addSubject() { const res:any=await apiPost('/api/v1/teachers/subjects',{subject_id:subjectId, academic_level_id:levelId, price:{amount:'2000.00'}, session_duration_minutes:60},token); addLog(`Subject added ${res.data.id}`) }
   async function createSlot() { const starts=new Date(Date.now()+7*86400000).toISOString(); const ends=new Date(Date.now()+7*86400000+3600000).toISOString(); const res:any=await apiPost('/api/v1/teachers/availability/slots',{starts_at:starts, ends_at:ends, mode:'ONLINE'},token); addLog(`Slot ${res.data.id}`) }
-  async function bookings() { const res:any=await apiGet('/api/v1/bookings?scope=teacher',token); addLog(`Teacher bookings ${res.data.length}`) }
-  async function sessions() { const res:any=await apiGet('/api/v1/sessions',token); addLog(`Sessions ${res.data.length}`); if(res.data[0]) setSessionId(res.data[0].id) }
+  async function bookings() { const res:any=await apiGet('/api/v1/bookings?scope=teacher',token); setBookingsRows(res.data || []); addLog(`Teacher bookings ${res.data.length}`) }
+  async function sessions() { const res:any=await apiGet('/api/v1/sessions',token); setSessionsRows(res.data || []); addLog(`Sessions ${res.data.length}`); if(res.data[0]) setSessionId(res.data[0].id) }
   async function startSession() { const res:any=await apiPost(`/api/v1/sessions/${sessionId}/start`,{},token); addLog(`Session ${res.data.status}`) }
   async function completeSession() { const res:any=await apiPost(`/api/v1/sessions/${sessionId}/complete`,{},token); addLog(`Session ${res.data.status}`) }
   async function studentNoShow() { const res:any=await apiPost(`/api/v1/sessions/${sessionId}/no-show`,{no_show_type:'STUDENT'},token); addLog(`No-show ${res.data.status}`) }
@@ -133,14 +147,212 @@ export default function TeacherDashboardShell() {
     addLog(`My verifications: ${(res.data.verifications || []).length} (profile ${res.data.profile_verification_status})`)
   }
 
+  // ---- Frontend Flow Audit: taxonomy / rules / slots / flows ----
+  async function loadTaxonomy() {
+    const res: any = await apiGet('/api/v1/taxonomy')
+    setTaxonomy(res.data)
+    addLog(`Taxonomy: ${res.data.subjects.length} subjects, ${res.data.academic_levels.length} levels`)
+  }
+  async function loadMySubjects() {
+    const res: any = await apiGet('/api/v1/teachers/subjects', token)
+    setMySubjects(res.data || [])
+    addLog(`My subjects: ${(res.data || []).length}`)
+  }
+  async function loadMyRules() {
+    const res: any = await apiGet('/api/v1/teachers/availability/rules', token)
+    setMyRules(res.data || [])
+    addLog(`Availability rules: ${(res.data || []).length}`)
+  }
+  function ruleBody() {
+    return {
+      day_of_week: Number(ruleForm.day_of_week),
+      start_time: ruleForm.start_time,
+      end_time: ruleForm.end_time,
+      mode: ruleForm.mode,
+      timezone: ruleForm.timezone || 'Africa/Algiers',
+      effective_from: ruleForm.effective_from || undefined,
+      effective_to: ruleForm.effective_to || undefined,
+      slot_duration_minutes: Number(ruleForm.slot_duration_minutes) || 60,
+    }
+  }
+  async function createRule() {
+    try {
+      const res: any = await apiPost('/api/v1/teachers/availability/rules', ruleBody(), token)
+      setRuleResult(`Rule created — ${res.data.slots_generated} slot(s) generated${res.data.skipped_overlaps?.length ? `, ${res.data.skipped_overlaps.length} overlap candidate(s) skipped` : ''}`)
+      addLog(`Rule ${res.data.id.slice(0,8)}… created (${res.data.slots_generated} slots)`)
+      await loadMyRules(); await loadMySlots()
+    } catch (e: any) { setRuleResult(`Rule rejected: ${e.message}`); addLog(`Rule rejected: ${e.message}`) }
+  }
+  function editRule(r: any) {
+    setRuleEditId(r.id)
+    setRuleForm({
+      day_of_week: String(r.day_of_week), start_time: String(r.start_time).slice(0, 5), end_time: String(r.end_time).slice(0, 5),
+      mode: r.mode, timezone: r.timezone, effective_from: String(r.effective_from || '').slice(0, 10),
+      effective_to: String(r.effective_to || '').slice(0, 10), slot_duration_minutes: '60',
+    })
+    addLog(`Rule ${r.id.slice(0,8)}… loaded into the form`)
+  }
+  async function updateRule() {
+    if (!ruleEditId) return
+    try {
+      const res: any = await apiRequest(`/api/v1/teachers/availability/rules/${ruleEditId}`, { method: 'PATCH', body: JSON.stringify(ruleBody()), token })
+      setRuleResult(`Rule updated — ${res.data.slots_generated} slot(s) regenerated; ${res.data.future_booked_kept} booked kept${res.data.warning ? ` (${res.data.warning})` : ''}`)
+      addLog(`Rule ${ruleEditId.slice(0,8)}… updated`)
+      await loadMyRules(); await loadMySlots()
+    } catch (e: any) { setRuleResult(`Update rejected: ${e.message}`); addLog(`Rule update rejected: ${e.message}`) }
+  }
+  async function deactivateRule(id: string) {
+    try {
+      await apiRequest(`/api/v1/teachers/availability/rules/${id}`, { method: 'DELETE', token })
+      setRuleResult(`Rule ${id.slice(0,8)}… deactivated (future AVAILABLE slots cancelled)`)
+      addLog(`Rule ${id.slice(0,8)}… deactivated`)
+      await loadMyRules(); await loadMySlots()
+    } catch (e: any) { addLog(`Deactivate rejected: ${e.message}`) }
+  }
+  async function loadMySlots() {
+    const res: any = await apiGet('/api/v1/teachers/availability/slots', token)
+    setMySlots(res.data || [])
+    addLog(`Slots: ${(res.data || []).length}`)
+  }
+  async function blockSlot(id: string, unblock: boolean) {
+    try {
+      await apiPost(`/api/v1/teachers/availability/slots/${id}/${unblock ? 'unblock' : 'block'}`, { reason: unblock ? undefined : 'Teacher blocked' }, token)
+      addLog(`Slot ${id.slice(0,8)}… ${unblock ? 'unblocked' : 'blocked'}`)
+      await loadMySlots()
+    } catch (e: any) { addLog(`Slot action rejected: ${e.message}`) }
+  }
+  async function loadBookingsRows() {
+    const res: any = await apiGet('/api/v1/bookings?scope=teacher', token)
+    setBookingsRows(res.data || [])
+    addLog(`Teacher bookings ${(res.data || []).length}`)
+  }
+  async function loadSessionsRows() {
+    const res: any = await apiGet('/api/v1/sessions', token)
+    setSessionsRows(res.data || [])
+    addLog(`Sessions ${(res.data || []).length}`)
+    if ((res.data || []).length) setTSessionId(res.data[0].id)
+  }
+  async function openTSession(id: string) {
+    setTSessionId(id)
+    try {
+      const [s, r] = await Promise.all([
+        apiGet(`/api/v1/sessions/${id}`, token),
+        apiGet(`/api/v1/sessions/${id}/report`, token).catch(() => ({ data: null } as any)),
+      ])
+      setTSessionDetail((s as any).data)
+      setTReportDetail((r as any).data)
+      addLog(`Session ${id.slice(0,8)}… ${(s as any).data.status}${(r as any).data ? ' + report' : ' (no report)'}`)
+    } catch (e: any) { addLog(`Session detail rejected: ${e.message}`) }
+  }
+
   return <>
     <section className="card"><span className="badge warning">Teacher vertical slice</span><h1>Teacher Dashboard</h1><p className="muted">DEV only. Configure subject IDs from seeded taxonomy.</p></section>
     <section className="grid">
       <div className="card"><h2>1. Login</h2><input value={email} onChange={e=>setEmail(e.target.value)} style={{width:'100%',padding:8}}/><br/><br/><button className="primary" onClick={registerLogin}>Register/Login</button></div>
       <div className="card"><h2>2. Profile</h2><button className="primary" onClick={updateProfile} disabled={!token}>Update profile</button></div>
-      <div className="card"><h2>3. Subject/Pricing</h2><input placeholder="subject_id" value={subjectId} onChange={e=>setSubjectId(e.target.value)} style={{width:'100%',padding:8}}/><br/><input placeholder="academic_level_id" value={levelId} onChange={e=>setLevelId(e.target.value)} style={{width:'100%',padding:8,marginTop:8}}/><br/><br/><button className="primary" onClick={addSubject} disabled={!token||!subjectId||!levelId}>Add subject</button></div>
-      <div className="card"><h2>4. Availability</h2><button className="primary" onClick={createSlot} disabled={!token}>Create slot</button> <button onClick={bookings} disabled={!token}>Bookings</button> <button onClick={sessions} disabled={!token}>Sessions</button><br/><br/><input placeholder="session_id" value={sessionId} onChange={e=>setSessionId(e.target.value)} style={{width:'100%',padding:8}}/><br/><br/><button onClick={startSession} disabled={!sessionId}>Start</button> <button onClick={completeSession} disabled={!sessionId}>Complete</button> <button onClick={studentNoShow} disabled={!sessionId}>Student no-show</button> <button onClick={submitReport} disabled={!sessionId}>Submit report</button></div>
-      <div className="card"><h2>5. Report correction (R14)</h2><p className="muted">Load an existing report and PATCH it. Assigned teacher only; edits are audited (REPORT_UPDATED) and regenerate progress events to keep the student passport consistent.</p>
+      <div className="card"><h2>3. Subject/Pricing</h2>
+        <button onClick={loadTaxonomy} disabled={!token}>Load taxonomy</button> <button onClick={loadMySubjects} disabled={!token}>My subjects</button>
+        <br/><br/>
+        <select value={subjectId} onChange={e=>setSubjectId(e.target.value)} style={{width:'100%',padding:8}}>
+          <option value="">subject…</option>
+          {taxonomy.subjects.map(s=><option key={s.id} value={s.id}>{s.code} — {s.name}</option>)}
+        </select>
+        <br/>
+        <select value={levelId} onChange={e=>setLevelId(e.target.value)} style={{width:'100%',padding:8,marginTop:8}}>
+          <option value="">academic level…</option>
+          {taxonomy.academic_levels.map(l=><option key={l.id} value={l.id}>{l.code} — {l.name}</option>)}
+        </select>
+        <br/><br/><button className="primary" onClick={addSubject} disabled={!token||!subjectId||!levelId}>Add subject</button>
+        {mySubjects.length > 0 && <ul style={{marginTop:8}}>{mySubjects.map(s=><li key={s.id} className="muted">{s.subject_code || s.subject_id?.slice(0,8)} / {s.academic_level_code || s.academic_level_id?.slice(0,8)} — {s.price_amount} {s.currency}{s.is_active===false?' (inactive)':''}</li>)}</ul>}
+      </div>
+      <div className="card"><h2>4. Availability rules (R9)</h2>
+        <p className="muted">Recurring weekly rules generate concrete slots (28-day horizon). Edits are prospective — booked sessions are never altered.</p>
+        <button onClick={loadMyRules} disabled={!token}>My rules</button> <button onClick={loadMySlots} disabled={!token}>My slots</button>
+        <div style={{marginTop:8}}>
+          <select value={ruleForm.day_of_week} onChange={e=>setRuleForm((p: any)=>({...p,day_of_week:e.target.value}))} style={{padding:8}}>
+            {['Sunday','Monday','Tuesday','Wednesday','Thursday','Friday','Saturday'].map((d,i)=><option key={d} value={i}>{d}</option>)}
+          </select>
+          <input value={ruleForm.start_time} onChange={e=>setRuleForm((p: any)=>({...p,start_time:e.target.value}))} style={{width:80,padding:8,marginLeft:6}}/>
+          <input value={ruleForm.end_time} onChange={e=>setRuleForm((p: any)=>({...p,end_time:e.target.value}))} style={{width:80,padding:8,marginLeft:6}}/>
+          <select value={ruleForm.mode} onChange={e=>setRuleForm((p: any)=>({...p,mode:e.target.value}))} style={{padding:8,marginLeft:6}}>
+            {['ONLINE','IN_PERSON','HYBRID'].map(m=><option key={m} value={m}>{m}</option>)}
+          </select>
+          <input placeholder="effective from YYYY-MM-DD" value={ruleForm.effective_from} onChange={e=>setRuleForm((p: any)=>({...p,effective_from:e.target.value}))} style={{width:170,padding:8,marginLeft:6}}/>
+          <input placeholder="effective to (optional)" value={ruleForm.effective_to} onChange={e=>setRuleForm((p: any)=>({...p,effective_to:e.target.value}))} style={{width:160,padding:8,marginLeft:6}}/>
+          <input type="number" min={5} max={240} value={ruleForm.slot_duration_minutes} onChange={e=>setRuleForm((p: any)=>({...p,slot_duration_minutes:e.target.value}))} style={{width:80,padding:8,marginLeft:6}}/>
+        </div>
+        <br/>
+        <button className="primary" onClick={createRule} disabled={!token}>Create rule</button>
+        {ruleEditId && <button onClick={updateRule} disabled={!token} style={{marginLeft:8}}>Update rule {ruleEditId.slice(0,8)}…</button>}
+        {ruleResult && <p className="muted">{ruleResult}</p>}
+        {myRules.length > 0 && <table style={{width:'100%',marginTop:10,borderCollapse:'collapse'}}>
+          <thead><tr style={{textAlign:'left',borderBottom:'1px solid #ccc'}}>
+            <th style={{padding:6}}>Day</th><th style={{padding:6}}>Window</th><th style={{padding:6}}>Mode</th><th style={{padding:6}}>Effective</th><th style={{padding:6}}>Active</th><th style={{padding:6}}></th>
+          </tr></thead>
+          <tbody>{myRules.map(r=><tr key={r.id} style={{borderBottom:'1px solid #eee'}}>
+            <td style={{padding:6}}>{['Sun','Mon','Tue','Wed','Thu','Fri','Sat'][r.day_of_week]}</td>
+            <td style={{padding:6}}>{String(r.start_time).slice(0,5)}–{String(r.end_time).slice(0,5)} {r.timezone}</td>
+            <td style={{padding:6}}>{r.mode}</td>
+            <td style={{padding:6}}>{String(r.effective_from).slice(0,10)}{r.effective_to ? ` → ${String(r.effective_to).slice(0,10)}` : ''}</td>
+            <td style={{padding:6}}>{r.is_active ? '✓' : '—'}</td>
+            <td style={{padding:6}}>
+              <button onClick={()=>editRule(r)}>edit</button>{' '}
+              {r.is_active && <button onClick={()=>deactivateRule(r.id)}>deactivate</button>}
+            </td>
+          </tr>)}</tbody>
+        </table>}
+        {mySlots.length > 0 && <table style={{width:'100%',marginTop:10,borderCollapse:'collapse'}}>
+          <thead><tr style={{textAlign:'left',borderBottom:'1px solid #ccc'}}>
+            <th style={{padding:6}}>Slot</th><th style={{padding:6}}>When</th><th style={{padding:6}}>Mode</th><th style={{padding:6}}>Status</th><th style={{padding:6}}></th>
+          </tr></thead>
+          <tbody>{mySlots.slice(0, 12).map(s=><tr key={s.id} style={{borderBottom:'1px solid #eee'}}>
+            <td style={{padding:6}}>{s.id.slice(0,8)}…</td>
+            <td style={{padding:6}}>{String(s.starts_at).slice(0,16)}</td>
+            <td style={{padding:6}}>{s.mode}</td>
+            <td style={{padding:6}}>{s.status}</td>
+            <td style={{padding:6}}>
+              {s.status === 'AVAILABLE' && <button onClick={()=>blockSlot(s.id, false)}>block</button>}
+              {s.status === 'BLOCKED' && <button onClick={()=>blockSlot(s.id, true)}>unblock</button>}
+            </td>
+          </tr>)}</tbody>
+        </table>}
+      </div>
+      <div className="card"><h2>5. Session lifecycle</h2><button onClick={loadBookingsRows} disabled={!token}>Bookings</button> <button onClick={loadSessionsRows} disabled={!token}>Sessions</button><br/><br/><input placeholder="session_id" value={sessionId} onChange={e=>setSessionId(e.target.value)} style={{width:'100%',padding:8}}/><br/><br/><button onClick={startSession} disabled={!sessionId}>Start</button> <button onClick={completeSession} disabled={!sessionId}>Complete</button> <button onClick={studentNoShow} disabled={!sessionId}>Student no-show</button> <button onClick={submitReport} disabled={!sessionId}>Submit report</button>
+        {bookingsRows.length > 0 && <table style={{width:'100%',marginTop:10,borderCollapse:'collapse'}}>
+          <thead><tr style={{textAlign:'left',borderBottom:'1px solid #ccc'}}>
+            <th style={{padding:6}}>Booking</th><th style={{padding:6}}>Status</th><th style={{padding:6}}>Student</th><th style={{padding:6}}>When</th><th style={{padding:6}}>Price</th>
+          </tr></thead>
+          <tbody>{bookingsRows.map(b=><tr key={b.id} style={{borderBottom:'1px solid #eee'}}>
+            <td style={{padding:6}}>{b.id.slice(0,8)}…</td><td style={{padding:6}}>{b.status}</td>
+            <td style={{padding:6}}>{b.student_display_name}</td><td style={{padding:6}}>{String(b.scheduled_start).slice(0,16)}</td>
+            <td style={{padding:6}}>{b.price_amount} {b.currency}</td>
+          </tr>)}</tbody>
+        </table>}
+        {sessionsRows.length > 0 && <table style={{width:'100%',marginTop:10,borderCollapse:'collapse'}}>
+          <thead><tr style={{textAlign:'left',borderBottom:'1px solid #ccc'}}>
+            <th style={{padding:6}}>Session</th><th style={{padding:6}}>Status</th><th style={{padding:6}}>Attendance</th><th style={{padding:6}}>Scheduled</th><th style={{padding:6}}></th>
+          </tr></thead>
+          <tbody>{sessionsRows.map(s=><tr key={s.id} style={{borderBottom:'1px solid #eee'}}>
+            <td style={{padding:6}}>{s.id.slice(0,8)}…</td><td style={{padding:6}}>{s.status}</td>
+            <td style={{padding:6}}>{s.attendance_status || '—'}</td><td style={{padding:6}}>{String(s.scheduled_start).slice(0,16)}</td>
+            <td style={{padding:6}}><button onClick={()=>openTSession(s.id)}>open</button></td>
+          </tr>)}</tbody>
+        </table>}
+        {tSessionDetail && <div style={{marginTop:10,borderTop:'1px solid #ccc',paddingTop:8}}>
+          <h3>Session {tSessionDetail.id.slice(0,8)}… — {tSessionDetail.status}</h3>
+          <p className="muted">attendance {tSessionDetail.attendance_status || '—'} · {String(tSessionDetail.scheduled_start).slice(0,16)}</p>
+          {tReportDetail ? <div>
+            <h4>Report{tReportDetail.is_corrected ? ' (corrected)' : ''}</h4>
+            <p className="muted">Participation {tReportDetail.participation || '—'} · progress {tReportDetail.progress_indicator ?? '—'}</p>
+            <p><b>Topics:</b> {(tReportDetail.topics_covered || []).join(', ') || '—'}</p>
+            <p><b>Skills:</b> {(tReportDetail.skills_practiced || []).join(', ') || '—'}</p>
+            <p><b>Observations:</b> {tReportDetail.teacher_observations || '—'}</p>
+            <p><b>Homework:</b> {tReportDetail.homework || '—'} · <b>Revision:</b> {tReportDetail.recommended_revision || '—'}</p>
+            <p><b>Next objectives:</b> {(tReportDetail.next_objectives || []).join(', ') || '—'}</p>
+          </div> : <p className="muted">No report yet — submit one via the lifecycle card.</p>}
+        </div>}
+      </div>
+      <div className="card"><h2>6. Report correction (R14)</h2><p className="muted">Load an existing report and PATCH it. Assigned teacher only; edits are audited (REPORT_UPDATED) and regenerate progress events to keep the student passport consistent.</p>
         <input placeholder="session_id (with report)" value={repSessionId} onChange={e=>setRepSessionId(e.target.value)} style={{width:'100%',padding:8}}/>
         <br/><button onClick={loadReport} disabled={!token||!repSessionId}>Load report</button>
         {rep && <div style={{marginTop:10}}>

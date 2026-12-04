@@ -27,6 +27,8 @@ urlpatterns = [
     path("teachers/availability/slots/<uuid:slot_id>/unblock", views.teacher_availability_unblock),
     path("teachers/search", views.teachers_search),
     path("teachers/match", views.teachers_match),
+    # Frontend Flow Audit F1: public taxonomy for search filters / subject form
+    path("taxonomy", views.taxonomy),
     path("teachers/<uuid:teacher_id>", views.teacher_profile),
     path("teachers/<uuid:teacher_id>/trust-profile", views.teacher_trust_profile),
     path("teachers/<uuid:teacher_id>/reviews", views.teacher_reviews),

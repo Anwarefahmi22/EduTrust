@@ -54,11 +54,46 @@ export default function AdminDashboardShell() {
   const [dRefundAmount, setDRefundAmount] = useState('')
   const [dResolveTarget, setDResolveTarget] = useState('')
   const [dResolveResult, setDResolveResult] = useState('')
+  // Frontend Flow Audit — admin: session/report viewer (dispute workflow) + ledger reads
+  const [sessionRows, setSessionRows] = useState<any[]>([])
+  const [viewerSessionId, setViewerSessionId] = useState('')
+  const [viewerSession, setViewerSession] = useState<any | null>(null)
+  const [viewerReport, setViewerReport] = useState<any | null>(null)
+  const [ledgerRows, setLedgerRows] = useState<any[]>([])
+  const [ledgerDetail, setLedgerDetail] = useState<any | null>(null)
   const addLog = (m: string) => setLog((l) => [m, ...l].slice(0, 12))
   async function loginOnly() { const res:any=await apiPost('/api/v1/auth/login',{identifier:email,password}); setToken(res.data.access_token); addLog('Admin logged in') }
   async function securityEvents() { const res:any=await apiGet('/api/v1/admin/security-events',token); addLog(`Security events ${res.data.count}`) }
   async function events() { const res:any=await apiGet('/api/v1/admin/events',token); addLog(`Event ledger ${res.data.length}`) }
-  async function sessions() { const res:any=await apiGet('/api/v1/sessions',token); addLog(`Operational sessions ${res.data.length}`) }
+  async function sessions() { const res:any=await apiGet('/api/v1/sessions',token); setSessionRows(res.data || []); addLog(`Operational sessions ${res.data.length}`) }
+  async function openSessionViewer(id?: string) {
+    const sid = id || viewerSessionId
+    if (!sid) return
+    setViewerSessionId(sid)
+    try {
+      const [s, r] = await Promise.all([
+        apiGet(`/api/v1/sessions/${sid}`, token),
+        apiGet(`/api/v1/sessions/${sid}/report`, token).catch(() => ({ data: null } as any)),
+      ])
+      setViewerSession((s as any).data)
+      setViewerReport((r as any).data)
+      addLog(`Session viewer: ${sid.slice(0,8)}… ${(s as any).data.status} (READ_SESSION audited)`)
+    } catch (e: any) { addLog(`Session viewer rejected: ${e.message}`) }
+  }
+  async function loadLedger() {
+    try {
+      const res: any = await apiGet('/api/v1/admin/ledger/transactions', token)
+      setLedgerRows(res.data || [])
+      addLog(`Ledger transactions: ${(res.data || []).length}`)
+    } catch (e: any) { addLog(`Ledger rejected: ${e.message}`) }
+  }
+  async function viewLedgerTx(id: string) {
+    try {
+      const res: any = await apiGet(`/api/v1/admin/ledger/transactions/${id}`, token)
+      setLedgerDetail(res.data)
+      addLog(`Ledger tx ${id.slice(0,8)}… ${res.data.status || ''}`)
+    } catch (e: any) { addLog(`Ledger detail rejected: ${e.message}`) }
+  }
   async function operationalReviews() {
     const res: any = await apiGet('/api/v1/reviews', token)
     setReviews(res.data || [])
@@ -507,6 +542,58 @@ export default function AdminDashboardShell() {
         </tr>)}</tbody>
       </table></div>}
       <p className="muted">List read is audited (ADMIN_ACTION). Sensitive drilldown (redacted payment detail) is OPS/ADMIN and audited (ADMIN_ACTION + ADMIN_ACCESS).</p>
+    </section>
+    <section className="card"><span className="badge warning">Flow · Session report</span><h2>Session &amp; report viewer</h2>
+      <p className="muted">Operational read for the dispute workflow: full session state and the teacher's report (reads are audited — READ_SESSION / READ_SESSION_REPORT).</p>
+      <button onClick={sessions} disabled={!token}>Load session list</button>{' '}
+      <input placeholder="session UUID" value={viewerSessionId} onChange={e=>setViewerSessionId(e.target.value)} style={{width:280,padding:8}}/>{' '}
+      <button className="primary" onClick={()=>openSessionViewer()} disabled={!token || !viewerSessionId}>Open</button>
+      {sessionRows.length > 0 && <table style={{width:'100%',marginTop:12,borderCollapse:'collapse'}}>
+        <thead><tr style={{textAlign:'left',borderBottom:'1px solid #ccc'}}>
+          <th style={{padding:6}}>Session</th><th style={{padding:6}}>Status</th><th style={{padding:6}}>Attendance</th><th style={{padding:6}}>Scheduled</th><th style={{padding:6}}></th>
+        </tr></thead>
+        <tbody>{sessionRows.slice(0, 10).map(s => <tr key={s.id} style={{borderBottom:'1px solid #eee'}}>
+          <td style={{padding:6}}>{s.id.slice(0,8)}…</td>
+          <td style={{padding:6}}>{s.status}</td>
+          <td style={{padding:6}}>{s.attendance_status || '—'}</td>
+          <td style={{padding:6}}>{String(s.scheduled_start).slice(0,16)}</td>
+          <td style={{padding:6}}><button onClick={()=>openSessionViewer(s.id)}>open</button></td>
+        </tr>)}</tbody>
+      </table>}
+      {viewerSession && <div style={{marginTop:12,borderTop:'1px solid #ccc',paddingTop:10}}>
+        <h3>Session {viewerSession.id.slice(0,8)}… — {viewerSession.status}</h3>
+        <p className="muted">attendance {viewerSession.attendance_status || '—'} · booking {String(viewerSession.booking_id).slice(0,8)}… · {String(viewerSession.scheduled_start).slice(0,16)} → {String(viewerSession.scheduled_end).slice(11,16)}</p>
+        {viewerReport ? <div>
+          <h4>Teacher report{viewerReport.is_corrected ? ' (corrected)' : ''}</h4>
+          <p className="muted">Participation {viewerReport.participation || '—'} · progress indicator {viewerReport.progress_indicator ?? '—'}</p>
+          <p><b>Topics:</b> {(viewerReport.topics_covered || []).join(', ') || '—'}</p>
+          <p><b>Skills:</b> {(viewerReport.skills_practiced || []).join(', ') || '—'}</p>
+          <p><b>Observations:</b> {viewerReport.teacher_observations || '—'}</p>
+          <p><b>Homework:</b> {viewerReport.homework || '—'} · <b>Revision:</b> {viewerReport.recommended_revision || '—'}</p>
+          <p><b>Next objectives:</b> {(viewerReport.next_objectives || []).join(', ') || '—'}</p>
+          {(viewerReport.progress_events || []).length > 0 && <ul>{(viewerReport.progress_events as any[]).map((pe: any)=><li key={pe.id} className="muted">progress: {pe.topic || pe.event_type}{pe.note ? ` — ${pe.note}` : ''}</li>)}</ul>}
+        </div> : <p className="muted">No report submitted for this session.</p>}
+      </div>}
+    </section>
+    <section className="card"><span className="badge warning">Flow · Pay / audit</span><h2>Ledger transactions</h2>
+      <p className="muted">Internal marketplace ledger reads (§14.5). Every transaction and its entries; POSTED/DRAFT/VOIDED states; detail access is audited.</p>
+      <button className="primary" onClick={loadLedger} disabled={!token}>Load transactions</button>
+      {ledgerRows.length > 0 && <table style={{width:'100%',marginTop:12,borderCollapse:'collapse'}}>
+        <thead><tr style={{textAlign:'left',borderBottom:'1px solid #ccc'}}>
+          <th style={{padding:6}}>Transaction</th><th style={{padding:6}}>Type</th><th style={{padding:6}}>Status</th><th style={{padding:6}}>Created</th><th style={{padding:6}}></th>
+        </tr></thead>
+        <tbody>{ledgerRows.slice(0, 10).map(t => <tr key={t.id} style={{borderBottom:'1px solid #eee'}}>
+          <td style={{padding:6}}>{t.id.slice(0,8)}…</td>
+          <td style={{padding:6}}>{t.transaction_type}</td>
+          <td style={{padding:6}}>{t.status}</td>
+          <td style={{padding:6}}>{String(t.created_at).slice(0,16)}</td>
+          <td style={{padding:6}}><button onClick={()=>viewLedgerTx(t.id)}>detail</button></td>
+        </tr>)}</tbody>
+      </table>}
+      {ledgerDetail && <div style={{marginTop:12,borderTop:'1px solid #ccc',paddingTop:10}}>
+        <h3>Transaction {ledgerDetail.id.slice(0,8)}… — {ledgerDetail.transaction_type} ({ledgerDetail.status})</h3>
+        <ul>{(ledgerDetail.entries || ledgerDetail.ledger_entries || []).map((e: any)=><li key={e.id} className="muted">{e.direction} {e.amount} {e.currency} — {e.account_type || e.account || ''} {e.entry_type || ''}</li>)}</ul>
+      </div>}
     </section>
     <section className="card"><span className="badge warning">R15 — Notification dispatch (DEV worker)</span><h2>Notification worker</h2>
       <p className="muted">Manual OPS/ADMIN trigger for the in-app dispatch worker (Architecture 20.4 <code>/internal/notifications/send-pending</code>). Drains PENDING in-app notifications to DELIVERED; disabled channels are marked FAILED; a future <code>scheduled_for</code> is kept for the next run. Idempotent and audited.</p>

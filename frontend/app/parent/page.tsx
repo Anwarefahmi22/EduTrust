@@ -2,21 +2,48 @@
 import { useState } from 'react'
 import { apiGet, apiPost } from '../../lib/api'
 
+// Frontend Flow Audit v1.0 — the five named flows (search, book, pay,
+// session report, disputes) are rendered end-to-end on this page against
+// the existing backend surface (audit doc: EduTrust_Frontend_Backend_Flow_
+// Audit_v1.0.md).
 export default function ParentDashboardShell() {
   const [email, setEmail] = useState(`parent-${Date.now()}@example.com`)
   const [password] = useState('StrongPassword123!')
   const [token, setToken] = useState('')
   const [studentId, setStudentId] = useState('')
+  const [log, setLog] = useState<string[]>([])
+  const addLog = (m: string) => setLog((l) => [m, ...l].slice(0, 12))
+
+  // ---- Search flow ----
+  const VERIFIED_STATUSES = ['IDENTITY_VERIFIED', 'QUALIFICATION_REVIEWED']
+  const [taxonomy, setTaxonomy] = useState<{ subjects: any[]; academic_levels: any[] }>({ subjects: [], academic_levels: [] })
+  const [fMode, setFMode] = useState('')
+  const [fSubject, setFSubject] = useState('')
+  const [fLevel, setFLevel] = useState('')
+  const [searchResults, setSearchResults] = useState<any[]>([])
+  const [selectedTeacherId, setSelectedTeacherId] = useState('')
+  const [teacherDetail, setTeacherDetail] = useState<any | null>(null)
+  const [trustProfile, setTrustProfile] = useState<any | null>(null)
+  const [teacherReviews, setTeacherReviews] = useState<any[]>([])
   const [teacherSubjectId, setTeacherSubjectId] = useState('')
   const [slotId, setSlotId] = useState('')
-  const [searchResults, setSearchResults] = useState<any[]>([])
-  const [teacherChoice, setTeacherChoice] = useState<{ name: string; status: string } | null>(null)
-  const VERIFIED_STATUSES = ['IDENTITY_VERIFIED', 'QUALIFICATION_REVIEWED']
+
+  // ---- Book flow ----
   const [bookingId, setBookingId] = useState('')
+  const [bookings, setBookings] = useState<any[]>([])
+  const [bookingDetail, setBookingDetail] = useState<any | null>(null)
+
+  // ---- Pay flow ----
   const [paymentId, setPaymentId] = useState('')
-  const [sessionId, setSessionId] = useState('')
-  const [log, setLog] = useState<string[]>([])
+  const [paymentDetail, setPaymentDetail] = useState<any | null>(null)
+
+  // ---- Session report flow ----
   const [sessions, setSessions] = useState<any[]>([])
+  const [sessionId, setSessionId] = useState('')
+  const [sessionDetail, setSessionDetail] = useState<any | null>(null)
+  const [reportDetail, setReportDetail] = useState<any | null>(null)
+
+  // ---- Reviews & disputes ----
   const [reviewSessionId, setReviewSessionId] = useState('')
   const [rating, setRating] = useState('5')
   const [reviewComment, setReviewComment] = useState('')
@@ -26,35 +53,19 @@ export default function ParentDashboardShell() {
   const [disputeDesc, setDisputeDesc] = useState('')
   const [myDisputes, setMyDisputes] = useState<any[]>([])
   const [disputeDetail, setDisputeDetail] = useState<any | null>(null)
-  const [refundState, setRefundState] = useState('')
+
+  // ---- Notifications ----
   const [notifications, setNotifications] = useState<any[]>([])
-  const addLog = (m: string) => setLog((l) => [m, ...l].slice(0, 12))
-  // R12 in-app notifications (UI baseline P-27: unread/read list, cards,
-  // category icons, target navigation) via the approved endpoints.
   const CATEGORY_ICON: Record<string, string> = {
     booking: '📅', payment: '💳', session: '📆', session_report: '📝',
     dispute: '⚖️', refund: '↩️', payout: '💰', teacher_verification: '✅',
   }
-  async function loadNotifications() {
-    const res: any = await apiGet('/api/v1/notifications', token)
-    setNotifications(res.data || [])
-    addLog(`Notifications: ${(res.data || []).length}`)
-  }
-  async function markRead(id: string) {
-    await apiPost(`/api/v1/notifications/${id}/read`, {}, token)
-    setNotifications(ns => ns.map(n => (n.id === id ? { ...n, status: 'READ' } : n)))
-    addLog('Notification marked read')
-  }
-  function openTarget(n: any) {
-    if (n.entity_type === 'session' && n.entity_id) { setSessionId(n.entity_id); viewSession() }
-    else if (n.entity_type === 'session_report' && n.entity_id) { setSessionId(n.entity_id); viewReport() }
-    else addLog(`Target: ${n.entity_type || '—'} ${n.entity_id || ''}`)
-  }
-  // UX v1.1 Patch 1 parent-facing labels; "completed" (refunded) only when SUCCEEDED.
   const REFUND_PARENT_LABEL: Record<string, string> = {
     REQUESTED: 'Refund requested', APPROVED: 'Refund approved', PROVIDER_PENDING: 'Refund processing',
     SUCCEEDED: 'Refund completed', FAILED: 'Refund failed', REJECTED: 'Refund rejected', CANCELLED: 'Refund cancelled',
   }
+  const refundLabel = (s: string) => (REFUND_PARENT_LABEL as Record<string, string>)[s] || s
+
   async function registerLogin() {
     await apiPost('/api/v1/auth/register', { role: 'PARENT', full_name: 'Parent User', email, password })
     const res: any = await apiPost('/api/v1/auth/login', { identifier: email, password })
@@ -64,64 +75,107 @@ export default function ParentDashboardShell() {
     const res: any = await apiPost('/api/v1/students', { display_name: 'Ahmed' }, token)
     setStudentId(res.data.id); addLog(`Student created ${res.data.id}`)
   }
+  async function loadTaxonomy() {
+    const res: any = await apiGet('/api/v1/taxonomy')
+    setTaxonomy(res.data)
+    addLog(`Taxonomy: ${res.data.subjects.length} subjects, ${res.data.academic_levels.length} levels`)
+  }
+
+  // ---- Search + teacher detail (audit §4 parent.1) ----
   async function searchTeachers() {
-    const res: any = await apiGet('/api/v1/teachers/search?mode=ONLINE', token)
+    const qs = new URLSearchParams()
+    if (fMode) qs.set('mode', fMode)
+    if (fSubject) qs.set('subject_id', fSubject)
+    if (fLevel) qs.set('academic_level_id', fLevel)
+    const res: any = await apiGet(`/api/v1/teachers/search?${qs.toString()}`, token)
     const rows: any[] = res.data || []
     setSearchResults(rows)
-    // Prefer a verified teacher (VS7 verification_status is exposed on every search row).
-    const pick = rows.find(r => VERIFIED_STATUSES.includes(r.verification_status)) || rows[0]
-    if (pick) {
-      setTeacherSubjectId(pick.teacher_subject_id); setSlotId(pick.slot_id)
-      setTeacherChoice({ name: pick.public_name, status: pick.verification_status })
-      addLog(`Found teacher ${pick.public_name} (${pick.verification_status})`)
-    } else addLog('No teacher with available ONLINE slot found')
+    addLog(`Search: ${rows.length} teacher(s) with available slots`)
   }
+  async function selectResult(r: any) {
+    setSelectedTeacherId(r.teacher_id)
+    setTeacherSubjectId(r.teacher_subject_id)
+    setSlotId(r.slot_id)
+    try {
+      const [detail, trust, revs] = await Promise.all([
+        apiGet(`/api/v1/teachers/${r.teacher_id}`, token),
+        apiGet(`/api/v1/teachers/${r.teacher_id}/trust-profile`, token),
+        apiGet(`/api/v1/teachers/${r.teacher_id}/reviews`, token),
+      ])
+      setTeacherDetail((detail as any).data)
+      setTrustProfile((trust as any).data)
+      setTeacherReviews((revs as any).data || [])
+      addLog(`Teacher ${r.public_name} selected — trust profile + ${(revs as any).data.length} review(s) loaded`)
+    } catch (e: any) { addLog(`Teacher detail rejected: ${e.message}`) }
+  }
+
+  // ---- Booking (audit §4 parent.2) ----
   async function holdBooking() {
     const res: any = await apiPost('/api/v1/bookings/hold', { student_id: studentId, teacher_subject_id: teacherSubjectId, availability_slot_id: slotId }, token, `hold-${crypto.randomUUID()}`)
     setBookingId(res.data.booking.id); addLog(`Booking held ${res.data.booking.id}`)
+    await loadBookings()
   }
+  async function loadBookings() {
+    const res: any = await apiGet('/api/v1/bookings', token)
+    setBookings(res.data || [])
+    addLog(`Bookings: ${res.data.length}`)
+  }
+  async function viewBooking(id: string) {
+    try {
+      const res: any = await apiGet(`/api/v1/bookings/${id}`, token)
+      setBookingDetail(res.data)
+      addLog(`Booking ${id.slice(0, 8)}… ${res.data.status}`)
+    } catch (e: any) { addLog(`Booking detail rejected: ${e.message}`) }
+  }
+
+  // ---- Payment (audit §4 parent.3) ----
   async function initiatePayment() {
     const res: any = await apiPost('/api/v1/payments/initiate', { booking_id: bookingId, provider: 'OTHER' }, token, `pay-${crypto.randomUUID()}`)
     setPaymentId(res.data.payment.id); addLog(`Payment pending ${res.data.payment.id}`)
+    await viewPayment(res.data.payment.id)
+  }
+  async function viewPayment(id?: string) {
+    const pid = id || paymentId
+    if (!pid) return
+    try {
+      const res: any = await apiGet(`/api/v1/payments/${pid}`, token)
+      // refunds live on /payments/:id/refund-status; merge for one panel
+      const refundsRes: any = await apiGet(`/api/v1/payments/${pid}/refund-status`, token).catch(() => ({ data: { refunds: [] } } as any))
+      setPaymentDetail({ ...res.data, refunds: refundsRes.data?.refunds || [] })
+      addLog(`Payment ${res.data.status} — ${res.data.amount} ${res.data.currency}`)
+    } catch (e: any) { addLog(`Payment detail rejected: ${e.message}`) }
   }
   async function mockPaymentSuccess() {
     const res: any = await apiPost(`/api/v1/payments/${paymentId}/mock/succeed`, { provider_event_id: `evt-${crypto.randomUUID()}` }, token)
     setSessionId(res.data.session_id || ''); addLog(`Payment ${res.data.payment_status}; booking ${res.data.booking_status}; session ${res.data.session_id || 'none'}`)
+    await viewPayment(); await loadBookings()
   }
   async function mockPaymentFailure() {
     const res: any = await apiPost(`/api/v1/payments/${paymentId}/mock/fail`, { provider_event_id: `evt-${crypto.randomUUID()}` }, token)
     addLog(`Payment ${res.data.payment_status}; booking ${res.data.booking_status}`)
-  }
-  async function viewRefundStatus() {
-    try {
-      const res: any = await apiGet(`/api/v1/payments/${paymentId}`, token)
-      const refunds = res.data?.refunds || []
-      if (refunds.length === 0) { setRefundState('No refund activity on this payment'); addLog('Refund status: none') }
-      else {
-        const labels = refunds.map((r: any) => `${REFUND_PARENT_LABEL[r.status] || r.status}${r.approved_amount ? ` (${r.approved_amount} ${r.currency})` : ''}`).join(', ')
-        setRefundState(`Payment ${res.data.status} — ${labels}`)
-        addLog(`Refund status: ${labels}`)
-      }
-    } catch (e: any) { setRefundState(`Refund status rejected: ${e.message}`); addLog(`Refund status rejected: ${e.message}`) }
-  }
-  async function listBookings() {
-    const res: any = await apiGet('/api/v1/bookings', token)
-    addLog(`Bookings: ${res.data.length}`)
-  }
-  async function viewSession() {
-    const res: any = await apiGet(`/api/v1/sessions/${sessionId}`, token)
-    addLog(`Session ${res.data.status}; attendance ${res.data.attendance_status}`)
-  }
-  async function viewReport() {
-    const res: any = await apiGet(`/api/v1/sessions/${sessionId}/report`, token)
-    addLog(`Report topics: ${(res.data.topics_covered || []).join(', ')}; progress ${res.data.progress_events.length}`)
+    await viewPayment()
   }
 
+  // ---- Sessions & reports (audit §4 parent.4) ----
   async function loadSessions() {
     const res: any = await apiGet('/api/v1/sessions', token)
     setSessions(res.data || [])
     addLog(`Sessions loaded: ${res.data.length}`)
   }
+  async function selectSession(id: string) {
+    setSessionId(id)
+    try {
+      const [s, r] = await Promise.all([
+        apiGet(`/api/v1/sessions/${id}`, token),
+        apiGet(`/api/v1/sessions/${id}/report`, token).catch(() => ({ data: null } as any)),
+      ])
+      setSessionDetail((s as any).data)
+      setReportDetail((r as any).data)
+      addLog(`Session ${id.slice(0, 8)}… ${(s as any).data.status}${(r as any).data ? ' + report' : ' (no report yet)'}`)
+    } catch (e: any) { addLog(`Session detail rejected: ${e.message}`) }
+  }
+
+  // ---- Reviews & disputes (audit §4 parent.5) ----
   async function submitReview() {
     try {
       const res: any = await apiPost(`/api/v1/sessions/${reviewSessionId}/review`, { rating: Number(rating), comment: reviewComment }, token, `rev-${crypto.randomUUID()}`)
@@ -153,25 +207,163 @@ export default function ParentDashboardShell() {
       setDisputeDetail(res.data)
     } catch (e: any) { addLog(`Dispute detail rejected: ${e.message}`) }
   }
-  const refundLabel = (s: string) => (REFUND_PARENT_LABEL as Record<string, string>)[s] || s
+
+  // ---- Notifications ----
+  async function loadNotifications() {
+    const res: any = await apiGet('/api/v1/notifications', token)
+    setNotifications(res.data || [])
+    addLog(`Notifications: ${(res.data || []).length}`)
+  }
+  async function markRead(id: string) {
+    await apiPost(`/api/v1/notifications/${id}/read`, {}, token)
+    setNotifications(ns => ns.map(n => (n.id === id ? { ...n, status: 'READ' } : n)))
+    addLog('Notification marked read')
+  }
+  function openTarget(n: any) {
+    if (n.entity_type === 'session' && n.entity_id) selectSession(n.entity_id)
+    else if (n.entity_type === 'session_report' && n.entity_id) selectSession(n.entity_id)
+    else if (n.entity_type === 'booking' && n.entity_id) viewBooking(n.entity_id)
+    else addLog(`Target: ${n.entity_type || '—'} ${n.entity_id || ''}`)
+  }
 
   return <>
-    <section className="card"><span className="badge info">Parent vertical slice</span><h1>Parent Dashboard</h1><p className="muted">DEV marketplace flow only. No real payment.</p></section>
+    <section className="card"><span className="badge info">Parent vertical slice</span><h1>Parent Dashboard</h1>
+      <p className="muted">DEV marketplace flow only. No real payment. Flow coverage: search → book → pay → session report → disputes (see the Frontend × Backend Flow Audit).</p>
+    </section>
     <section className="grid">
       <div className="card"><h2>1. Login</h2><input value={email} onChange={e=>setEmail(e.target.value)} style={{width:'100%',padding:8}}/><br/><br/><button className="primary" onClick={registerLogin}>Register/Login</button></div>
       <div className="card"><h2>2. Student</h2><button className="primary" onClick={createStudent} disabled={!token}>Create student</button><p className="muted">{studentId || 'No student yet'}</p></div>
-      <div className="card"><h2>3. Search</h2><button className="primary" onClick={searchTeachers} disabled={!token}>Search teachers</button>
-        <p className="muted">{teacherChoice ? `Selected: ${teacherChoice.name} — ${teacherChoice.status}` : (slotId ? `slot ${slotId}` : 'No teacher selected')}</p>
-        <ul>{searchResults.map(r => <li key={r.teacher_id} className="muted">{r.public_name} — {r.verification_status}{VERIFIED_STATUSES.includes(r.verification_status) ? ' ✓' : ''} — {r.price_amount} {r.currency}</li>)}</ul>
+      <div className="card"><h2>3. Taxonomy</h2><button className="primary" onClick={loadTaxonomy}>Load subjects &amp; levels</button>
+        <p className="muted">{taxonomy.subjects.length ? `${taxonomy.subjects.length} subjects · ${taxonomy.academic_levels.length} levels` : 'Loads the IDs used by search filters'}</p>
       </div>
-      <div className="card"><h2>4. Booking</h2><button className="primary" onClick={holdBooking} disabled={!studentId || !slotId}>Hold slot</button> <button onClick={initiatePayment} disabled={!bookingId}>Initiate payment</button> <button onClick={mockPaymentSuccess} disabled={!paymentId}>Mock success</button> <button onClick={mockPaymentFailure} disabled={!paymentId}>Mock fail</button> <button onClick={listBookings} disabled={!token}>History</button> <button onClick={viewSession} disabled={!sessionId}>Session</button> <button onClick={viewReport} disabled={!sessionId}>Report</button> <button onClick={viewRefundStatus} disabled={!paymentId}>Refund status</button><p className="muted">{refundState || 'No refund activity yet'}</p></div>
     </section>
-    <section className="card"><span className="badge success">VS4 — Verified Review + Dispute</span><h2>VS4 · Review &amp; Dispute</h2>
-      <p className="muted">Completed sessions are review-eligible (server checks booking/payment state). Verification is derived by the server.</p>
+
+    {/* ---- SEARCH FLOW ---- */}
+    <section className="card"><span className="badge success">Flow · Search</span><h2>Find a teacher</h2>
+      <p className="muted">Filterable search over teachers with available slots (subject, level, mode). Select a result to load the full teacher profile, trust profile and public reviews.</p>
+      <select value={fMode} onChange={e=>setFMode(e.target.value)} style={{padding:8}}>
+        <option value="">any mode</option>
+        {['ONLINE','IN_PERSON','HYBRID'].map(m=><option key={m} value={m}>{m}</option>)}
+      </select>
+      <select value={fSubject} onChange={e=>setFSubject(e.target.value)} style={{padding:8,marginLeft:8}}>
+        <option value="">any subject</option>
+        {taxonomy.subjects.map(s=><option key={s.id} value={s.id}>{s.code} — {s.name}</option>)}
+      </select>
+      <select value={fLevel} onChange={e=>setFLevel(e.target.value)} style={{padding:8,marginLeft:8}}>
+        <option value="">any level</option>
+        {taxonomy.academic_levels.map(l=><option key={l.id} value={l.id}>{l.code} — {l.name}</option>)}
+      </select>
+      <button className="primary" onClick={searchTeachers} disabled={!token} style={{marginLeft:8}}>Search</button>
+      {searchResults.length > 0 && <table style={{width:'100%',marginTop:12,borderCollapse:'collapse'}}>
+        <thead><tr style={{textAlign:'left',borderBottom:'1px solid #ccc'}}>
+          <th style={{padding:6}}>Teacher</th><th style={{padding:6}}>Verification</th><th style={{padding:6}}>Subject</th>
+          <th style={{padding:6}}>Price</th><th style={{padding:6}}>Rating</th><th style={{padding:6}}>Next slot</th><th style={{padding:6}}></th>
+        </tr></thead>
+        <tbody>{searchResults.map(r => <tr key={r.teacher_id + r.slot_id} style={{borderBottom:'1px solid #eee'}}>
+          <td style={{padding:6}}>{r.public_name}</td>
+          <td style={{padding:6}}>{r.verification_status}{VERIFIED_STATUSES.includes(r.verification_status) ? ' ✓' : ''}</td>
+          <td style={{padding:6}}>{r.subject_code} / {r.academic_level_code}</td>
+          <td style={{padding:6}}>{r.price_amount} {r.currency}</td>
+          <td style={{padding:6}}>{r.verified_rating ? `${r.verified_rating}★ (${r.completed_sessions_count} sessions)` : 'new'}</td>
+          <td style={{padding:6}}>{String(r.starts_at).slice(0,16)}</td>
+          <td style={{padding:6}}><button className={selectedTeacherId===r.teacher_id?'primary':''} onClick={()=>selectResult(r)}>select</button></td>
+        </tr>)}</tbody>
+      </table>}
+      {teacherDetail && <div style={{marginTop:14,borderTop:'1px solid #ccc',paddingTop:10}}>
+        <h3>{teacherDetail.public_name} <span className="muted">({teacherDetail.verification_status} · {teacherDetail.listing_status})</span></h3>
+        <p className="muted">{teacherDetail.bio || 'no bio'}{teacherDetail.experience_years ? ` · ${teacherDetail.experience_years}y experience` : ''}{teacherDetail.languages?.length ? ` · ${teacherDetail.languages.join(', ')}` : ''}</p>
+        {trustProfile && <p className="muted">Trust: {trustProfile.completed_sessions_count} sessions · rating {trustProfile.verified_rating ?? '—'} ({trustProfile.review_count} reviews) · attendance {trustProfile.attendance_rate ?? '—'}% · ID ✓ {trustProfile.identity_verified ? 'yes' : 'no'} / qual ✓ {trustProfile.qualifications_verified ? 'yes' : 'no'}</p>}
+        <h4>Subjects</h4>
+        <ul>{(teacherDetail.subjects||[]).map((s:any)=><li key={s.teacher_subject_id} className="muted">{s.subject_name} ({s.academic_level_name}) — {s.price_amount} {s.currency} / {s.session_duration_minutes}min</li>)}</ul>
+        <h4>Next available slots</h4>
+        <ul>{(teacherDetail.available_slots||[]).map((s:any)=><li key={s.id} className="muted">{String(s.starts_at).slice(0,16)} → {String(s.ends_at).slice(11,16)} ({s.mode}){s.id===slotId?' — selected':''}</li>)}</ul>
+        <h4>Public reviews ({teacherReviews.length})</h4>
+        <ul>{teacherReviews.map(r=><li key={r.id} className="muted">{r.rating}★ — {r.comment || 'no comment'} {r.is_verified?'✓ verified':''}</li>)}</ul>
+        <p><b>Booking selection:</b> subject {teacherSubjectId ? teacherSubjectId.slice(0,8)+'…' : '—'} · slot {slotId ? slotId.slice(0,8)+'…' : '—'} (from the selected row)</p>
+      </div>}
+    </section>
+
+    {/* ---- BOOK FLOW ---- */}
+    <section className="card"><span className="badge success">Flow · Book</span><h2>Booking</h2>
+      <p className="muted">Hold the selected slot (7-minute DEV hold), then continue to payment. History shows every booking with its status and refund summary. (Cancel/reschedule are R4/R5 — not implemented.)</p>
+      <button className="primary" onClick={holdBooking} disabled={!studentId || !teacherSubjectId || !slotId}>Hold selected slot</button>{' '}
+      <button onClick={loadBookings} disabled={!token}>Reload history</button>
+      {bookings.length > 0 && <table style={{width:'100%',marginTop:12,borderCollapse:'collapse'}}>
+        <thead><tr style={{textAlign:'left',borderBottom:'1px solid #ccc'}}>
+          <th style={{padding:6}}>Booking</th><th style={{padding:6}}>Status</th><th style={{padding:6}}>Teacher</th><th style={{padding:6}}>When</th><th style={{padding:6}}>Price</th><th style={{padding:6}}></th>
+        </tr></thead>
+        <tbody>{bookings.map(b => <tr key={b.id} style={{borderBottom:'1px solid #eee'}}>
+          <td style={{padding:6}}>{b.id.slice(0,8)}…</td>
+          <td style={{padding:6}}>{b.status}</td>
+          <td style={{padding:6}}>{b.teacher_name}</td>
+          <td style={{padding:6}}>{String(b.scheduled_start).slice(0,16)}</td>
+          <td style={{padding:6}}>{b.price_amount} {b.currency}</td>
+          <td style={{padding:6}}><button onClick={()=>viewBooking(b.id)}>detail</button></td>
+        </tr>)}</tbody>
+      </table>}
+      {bookingDetail && <div style={{marginTop:12,borderTop:'1px solid #ccc',paddingTop:10}}>
+        <h3>Booking {bookingDetail.id.slice(0,8)}… — {bookingDetail.status}</h3>
+        <p className="muted">{String(bookingDetail.scheduled_start).slice(0,16)} → {String(bookingDetail.scheduled_end).slice(11,16)} · {bookingDetail.price_amount} {bookingDetail.currency}</p>
+        {bookingDetail.refund_summary?.has_refund_activity && <p className="muted">Refunds: {bookingDetail.refund_summary.active_refund_status ? refundLabel(bookingDetail.refund_summary.active_refund_status) + ' (active) · ' : ''}approved total {bookingDetail.refund_summary.total_approved_refund_amount} {bookingDetail.refund_summary.currency}</p>}
+      </div>}
+    </section>
+
+    {/* ---- PAY FLOW ---- */}
+    <section className="card"><span className="badge success">Flow · Pay</span><h2>Payment</h2>
+      <p className="muted">Initiate a DEV mock payment for the held booking, then simulate the provider outcome. The detail panel renders the payment state and its refunds (provider payloads stay redacted server-side).</p>
+      <button className="primary" onClick={initiatePayment} disabled={!bookingId}>Initiate payment</button>{' '}
+      <button onClick={mockPaymentSuccess} disabled={!paymentId}>Mock success</button>{' '}
+      <button onClick={mockPaymentFailure} disabled={!paymentId}>Mock fail</button>{' '}
+      <button onClick={()=>viewPayment()} disabled={!paymentId}>Refresh detail</button>
+      {paymentDetail && <div style={{marginTop:12,borderTop:'1px solid #ccc',paddingTop:10}}>
+        <h3>Payment {paymentDetail.id.slice(0,8)}… — {paymentDetail.status}</h3>
+        <p className="muted">{paymentDetail.amount} {paymentDetail.currency} · provider {paymentDetail.provider} · booking {String(paymentDetail.booking_id).slice(0,8)}… ({paymentDetail.booking_status})</p>
+        <p className="muted">initiated {String(paymentDetail.initiated_at).slice(0,16)}{paymentDetail.confirmed_at ? ` · confirmed ${String(paymentDetail.confirmed_at).slice(11,16)}` : ''}{paymentDetail.failed_at ? ` · failed ${String(paymentDetail.failed_at).slice(11,16)}` : ''}</p>
+        {(paymentDetail.refunds || []).length > 0
+          ? <ul>{(paymentDetail.refunds as any[]).map(r=><li key={r.id}>{refundLabel(r.status)}{r.approved_amount ? ` — ${r.approved_amount} ${r.currency}` : ''}</li>)}</ul>
+          : <p className="muted">No refunds on this payment.</p>}
+      </div>}
+    </section>
+
+    {/* ---- SESSION REPORT FLOW ---- */}
+    <section className="card"><span className="badge success">Flow · Session report</span><h2>Sessions &amp; reports</h2>
+      <p className="muted">Every session with its lifecycle state; select one to see the detail and the teacher's report (topics, skills, participation, homework, revision, objectives, progress events).</p>
       <button className="primary" onClick={loadSessions} disabled={!token}>Load sessions</button>
+      {sessions.length > 0 && <table style={{width:'100%',marginTop:12,borderCollapse:'collapse'}}>
+        <thead><tr style={{textAlign:'left',borderBottom:'1px solid #ccc'}}>
+          <th style={{padding:6}}>Session</th><th style={{padding:6}}>Status</th><th style={{padding:6}}>Attendance</th><th style={{padding:6}}>Scheduled</th><th style={{padding:6}}></th>
+        </tr></thead>
+        <tbody>{sessions.map(s => <tr key={s.id} style={{borderBottom:'1px solid #eee'}}>
+          <td style={{padding:6}}>{s.id.slice(0,8)}…</td>
+          <td style={{padding:6}}>{s.status}</td>
+          <td style={{padding:6}}>{s.attendance_status || '—'}</td>
+          <td style={{padding:6}}>{String(s.scheduled_start).slice(0,16)}</td>
+          <td style={{padding:6}}><button className={sessionId===s.id?'primary':''} onClick={()=>selectSession(s.id)}>open</button></td>
+        </tr>)}</tbody>
+      </table>}
+      {sessionDetail && <div style={{marginTop:12,borderTop:'1px solid #ccc',paddingTop:10}}>
+        <h3>Session {sessionDetail.id.slice(0,8)}… — {sessionDetail.status}</h3>
+        <p className="muted">attendance {sessionDetail.attendance_status || '—'} · {String(sessionDetail.scheduled_start).slice(0,16)} → {String(sessionDetail.scheduled_end).slice(11,16)}{sessionDetail.actual_start ? ` · actual ${String(sessionDetail.actual_start).slice(11,16)}` : ''}</p>
+        {reportDetail ? <div>
+          <h4>Teacher report {reportDetail.is_corrected ? '(corrected)' : ''}</h4>
+          <p className="muted">Participation {reportDetail.participation || '—'} · progress indicator {reportDetail.progress_indicator ?? '—'}</p>
+          <p><b>Topics:</b> {(reportDetail.topics_covered || []).join(', ') || '—'}</p>
+          <p><b>Skills:</b> {(reportDetail.skills_practiced || []).join(', ') || '—'}</p>
+          <p><b>Observations:</b> {reportDetail.teacher_observations || '—'}</p>
+          <p><b>Homework:</b> {reportDetail.homework || '—'}</p>
+          <p><b>Revision:</b> {reportDetail.recommended_revision || '—'}</p>
+          <p><b>Next objectives:</b> {(reportDetail.next_objectives || []).join(', ') || '—'}</p>
+          {(reportDetail.progress_events || []).length > 0 && <ul>{(reportDetail.progress_events as any[]).map(pe=><li key={pe.id} className="muted">progress: {pe.topic || pe.event_type}{pe.note ? ` — ${pe.note}` : ''}</li>)}</ul>}
+        </div> : <p className="muted">No report submitted for this session yet.</p>}
+      </div>}
+    </section>
+
+    {/* ---- DISPUTES FLOW ---- */}
+    <section className="card"><span className="badge success">Flow · Review &amp; dispute</span><h2>Review &amp; Dispute</h2>
+      <p className="muted">Completed sessions are review-eligible (server checks booking/payment state). Disputes open on a selected session and move to OPS/ADMIN resolution; the detail shows the timeline and any linked refunds.</p>
       <select value={reviewSessionId} onChange={e=>setReviewSessionId(e.target.value)} style={{padding:8}}>
         <option value="">select session…</option>
-        {sessions.map(s=><option key={s.id} value={s.id}>{s.status} — {s.scheduled_start}</option>)}
+        {sessions.map(s=><option key={s.id} value={s.id}>{s.status} — {s.id.slice(0,8)}…</option>)}
       </select>
       <select value={rating} onChange={e=>setRating(e.target.value)} style={{padding:8}}>{[5,4,3,2,1].map(n=><option key={n} value={n}>{n}</option>)}</select>
       <input placeholder="review comment" value={reviewComment} onChange={e=>setReviewComment(e.target.value)} style={{width:'100%',padding:8,marginTop:8}}/>
@@ -189,16 +381,19 @@ export default function ParentDashboardShell() {
       <button onClick={loadMyReviews} disabled={!token}>My reviews</button>
       <button onClick={loadMyDisputes} disabled={!token}>My disputes</button>
       <ul>{myReviews.map(r=><li key={r.id}>{r.rating}★ {r.teacher_public_name || ''} — verified={r.is_verified} ({r.comment || 'no comment'})</li>)}</ul>
-      <ul>{myDisputes.map(d=><li key={d.id}>{d.category} · {d.status} · priority {d.priority} — {d.description || ''} — <a href="#" onClick={(e) => { e.preventDefault(); viewDispute(d.id) }}>detail</a></li>)}</ul>
+      <ul>{myDisputes.map(d=><li key={d.id}>{d.category} · {d.status} · priority {d.priority} — {d.description || ''} — <a href="#" onClick={(e) => { e.preventDefault(); viewDispute(d.id) }}>timeline</a></li>)}</ul>
       {disputeDetail && <div>
         <h3>Dispute {disputeDetail.status} — {disputeDetail.category}</h3>
-        <p className="muted">{disputeDetail.description || 'no description'} · opened {String(disputeDetail.created_at).slice(0,10)}</p>
-        {disputeDetail.resolution && <p><b>Resolution:</b> {disputeDetail.resolution}</p>}
+        <p className="muted">opened {String(disputeDetail.created_at).slice(0,16)}{disputeDetail.resolved_at ? ` · resolved ${String(disputeDetail.resolved_at).slice(0,16)}` : ''} · priority {disputeDetail.priority}</p>
+        <p className="muted">{disputeDetail.description || 'no description'}</p>
+        {disputeDetail.resolution && <p><b>Resolution:</b> {disputeDetail.resolution}{disputeDetail.resolution_action ? ` (${disputeDetail.resolution_action})` : ''}</p>}
         {(disputeDetail.linked_refunds || []).length > 0 && (
           <ul>{(disputeDetail.linked_refunds as any[]).map(r => <li key={r.refund_id}>{refundLabel(r.status)}{r.approved_amount ? ` (${r.approved_amount} ${r.currency})` : ''}</li>)}</ul>
         )}
       </div>}
     </section>
+
+    {/* ---- Notifications ---- */}
     <section className="card"><span className="badge success">R12 — In-app notifications</span><h2>Notifications</h2>
       <p className="muted">Unread entries are bold; mark them read or open the related target.</p>
       <button className="primary" onClick={loadNotifications} disabled={!token}>Load notifications</button>

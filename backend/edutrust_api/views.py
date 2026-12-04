@@ -155,6 +155,16 @@ def teacher_availability_unblock(request, slot_id: str):
     from .services import block_unblock_slot
     return Response({"data": block_unblock_slot(request.user.id, slot_id, False, (request.data or {}).get("reason"), request_id=getattr(request, "request_id", None)), "request_id": getattr(request, "request_id", None)})
 
+# Frontend Flow Audit F1: public taxonomy (subject/level IDs for search
+# filters and the teacher subject form).
+@api_view(["GET"])
+@authentication_classes([])
+@permission_classes([])
+def taxonomy(request):
+    from .services import public_taxonomy
+    return Response({"data": public_taxonomy(), "request_id": getattr(request, "request_id", None)})
+
+
 @api_view(["GET"])
 @authentication_classes([])
 @permission_classes([])

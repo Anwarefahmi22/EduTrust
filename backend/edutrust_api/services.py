@@ -3487,6 +3487,23 @@ def _serialize_row_rows(rows: list[dict]) -> list[dict]:
     return [_serialize_row(r) for r in rows]
 
 
+def public_taxonomy() -> dict:
+    """GET /taxonomy (public). Frontend-flow support: teachers/search
+    filters and the teacher subject form take subject_id /
+    academic_level_id UUIDs, but no route previously listed the taxonomy
+    (Frontend Flow Audit F1). Read-only, unauthenticated, no events."""
+    return {
+        "subjects": fetchall(
+            "SELECT id::text, code, COALESCE(name_en, name_fr, name_ar) AS name FROM edutrust.subjects "
+            "WHERE is_active ORDER BY code"
+        ),
+        "academic_levels": fetchall(
+            "SELECT id::text, code, COALESCE(name_fr, name_ar) AS name FROM edutrust.academic_levels "
+            "WHERE is_active ORDER BY sort_order, code"
+        ),
+    }
+
+
 def _teacher_profile_id(user_id: str) -> str:
     teacher = fetchone("SELECT id::text FROM edutrust.teacher_profiles WHERE user_id=%s", [user_id])
     if not teacher:
