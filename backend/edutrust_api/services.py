@@ -3,6 +3,7 @@ from __future__ import annotations
 from datetime import timedelta
 import uuid
 from django.conf import settings
+from django.db import IntegrityError
 from django.utils import timezone
 
 from .audit import write_event, write_security_event
@@ -1215,6 +1216,372 @@ def run_cleanup_job(user_id: str, roles: list[str], request_id: str | None = Non
                           "auth_sessions_expired": auth_total})
     write_security_event("ADMIN_ACCESS", user_id=user_id, severity=2,
                          metadata={"entity": "jobs_cleanup", "request_id": request_id})
+    return summary
+
+
+# ---- R9 availability rules (API §10.3–10.5) + R15 job 3 slot generation ----
+# day_of_week convention: 0=Sunday .. 6=Saturday (the DDL CHECK is 0..6 and
+# the API §10.3 example day_of_week=6 is a Saturday). Slot boundaries are
+# generated in the rule's IANA timezone and stored as UTC instants.
+
+import zoneinfo as _zoneinfo
+from datetime import date as _date, datetime as _dt, time as _dtime, timedelta as _td, timezone as _dtz
+
+RULE_MODES = ("ONLINE", "IN_PERSON", "HYBRID")
+SLOT_GEN_HORIZON_DAYS = 28  # bounded horizon (API §10.3: "4–8 weeks"; default 4)
+SLOT_DEFAULT_MINUTES = 60
+
+
+def _parse_hhmm(value, field: str) -> _dtime:
+    try:
+        return _dtime.fromisoformat(str(value))
+    except (TypeError, ValueError):
+        raise ApiError("VALIDATION_ERROR", f"{field} must be HH:MM or HH:MM:SS.", 400)
+
+
+def _rule_timezone(name: str):
+    try:
+        return _zoneinfo.ZoneInfo(name)
+    except (_zoneinfo.ZoneInfoNotFoundError, ValueError, TypeError):
+        raise ApiError("VALIDATION_ERROR", f"timezone '{name}' is not a valid IANA timezone.", 400)
+
+
+def _parse_isodate(value, field: str):
+    if value in (None, ""):
+        return None
+    try:
+        return _date.fromisoformat(str(value))
+    except (TypeError, ValueError):
+        raise ApiError("VALIDATION_ERROR", f"{field} must be an ISO date (YYYY-MM-DD).", 400)
+
+
+def _rule_slot_minutes(rule: dict) -> int:
+    """Slot length for a rule: median duration of its already-generated
+    slots (the DDL has no per-rule duration column — recorded decision: the
+    generation length is derived from the rule's own slots), fallback 60.
+    Callers creating/patching a rule pass the request's
+    slot_duration_minutes explicitly for the initial batch."""
+    row = fetchone(
+        "SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY EXTRACT(EPOCH FROM (ends_at - starts_at)) / 60.0) AS m "
+        "FROM edutrust.availability_slots WHERE rule_id=%s",
+        [rule["id"]],
+    )
+    if row and row["m"] is not None:
+        return max(1, int(round(float(row["m"]))))
+    return SLOT_DEFAULT_MINUTES
+
+
+def _rule_window_spans(start_t: _dtime, end_t: _dtime, slot_minutes: int) -> list[tuple[_dtime, _dtime]]:
+    total = (end_t.hour * 60 + end_t.minute) - (start_t.hour * 60 + start_t.minute)
+    n_full = total // slot_minutes
+    if n_full <= 0:
+        return [(start_t, end_t)]  # window shorter than one slot: one window-length slot
+    spans = []
+    base = start_t.hour * 60 + start_t.minute
+    for i in range(n_full):
+        s = base + i * slot_minutes
+        e = s + slot_minutes
+        spans.append((_dtime(s // 60, s % 60), _dtime(e // 60, e % 60)))
+    return spans
+
+
+def _rule_occurrences(rule: dict, slot_minutes: int, date_from: _date, date_to: _date):
+    """Candidate (starts_utc, ends_utc) instants for one rule over a date
+    range (dates interpreted in the rule timezone). Incomplete window tails
+    are dropped (recorded decision: uniform fixed-length slots)."""
+    tz = _rule_timezone(rule["timezone"])
+    spans = _rule_window_spans(rule["start_time"], rule["end_time"], slot_minutes)
+    d = date_from
+    while d <= date_to:
+        if (d.weekday() + 1) % 7 == rule["day_of_week"]:
+            for ts, te in spans:
+                s = _dt.combine(d, ts, tzinfo=tz).astimezone(_dtz.utc)
+                e = _dt.combine(d, te, tzinfo=tz).astimezone(_dtz.utc)
+                yield s, e
+        d += _td(days=1)
+
+
+def _rule_gen_bounds(rule: dict, horizon_days: int = SLOT_GEN_HORIZON_DAYS):
+    """[from, to] dates (rule timezone) for generation: intersection of the
+    rolling horizon from today with the rule's effective range."""
+    tz = _rule_timezone(rule["timezone"])
+    today = _dt.now(tz).date()
+    frm = max(today, rule["effective_from"])
+    to = today + _td(days=horizon_days)
+    if rule["effective_to"] is not None:
+        to = min(to, rule["effective_to"])
+    return frm, to
+
+
+def _generate_rule_slots(rule: dict, slot_minutes: int, date_from: _date, date_to: _date,
+                         teacher_id: str | None = None):
+    """Insert AVAILABLE slots for a rule's occurrences; never touches any
+    existing slot (Planning §11 job 3: 'Do not alter booked slots
+    silently'). Candidates that would overlap an active (AVAILABLE/HELD/
+    BOOKED) slot are skipped and reported (API §10.5). Returns
+    (created_count, skipped_list)."""
+    created = 0
+    skipped: list[dict] = []
+    if date_from > date_to:
+        return created, skipped
+    teacher_id = teacher_id or rule["teacher_id"]
+    for s, e in _rule_occurrences(rule, slot_minutes, date_from, date_to):
+        conflict = fetchone(
+            "SELECT id::text FROM edutrust.availability_slots "
+            "WHERE teacher_id=%s AND status = ANY (ARRAY['AVAILABLE','HELD','BOOKED']::edutrust.availability_slot_status[]) "
+            "AND tstzrange(starts_at, ends_at, '[)') && tstzrange(%s::timestamptz, %s::timestamptz, '[)') LIMIT 1",
+            [teacher_id, s, e],
+        )
+        if conflict:
+            skipped.append({"starts_at": s.isoformat(), "conflicting_slot_id": conflict["id"]})
+            continue
+        try:
+            with tx():  # savepoint: the DB exclusion constraint is the final guard (API §10.5)
+                execute(
+                    "INSERT INTO edutrust.availability_slots (teacher_id, rule_id, starts_at, ends_at, mode, timezone, status) "
+                    "VALUES (%s, %s, %s, %s, %s::edutrust.teaching_mode, %s, 'AVAILABLE')",
+                    [teacher_id, rule["id"], s, e, rule["mode"], rule["timezone"]],
+                )
+            created += 1
+        except IntegrityError:
+            skipped.append({"starts_at": s.isoformat(), "conflicting_slot_id": None})
+    return created, skipped
+
+
+def _validate_rule_fields(data: dict, existing: dict | None = None) -> dict:
+    merged = dict(existing or {})
+    if "day_of_week" in data:
+        try:
+            dow = int(data["day_of_week"])
+        except (TypeError, ValueError):
+            raise ApiError("VALIDATION_ERROR", "day_of_week must be an integer 0 (Sunday) .. 6 (Saturday).", 400)
+        if not 0 <= dow <= 6:
+            raise ApiError("VALIDATION_ERROR", "day_of_week must be an integer 0 (Sunday) .. 6 (Saturday).", 400)
+        merged["day_of_week"] = dow
+    if "start_time" in data:
+        merged["start_time"] = _parse_hhmm(data["start_time"], "start_time")
+    if "end_time" in data:
+        merged["end_time"] = _parse_hhmm(data["end_time"], "end_time")
+    if "start_time" in data or "end_time" in data:
+        if merged.get("end_time", _dtime(0, 0)) <= merged.get("start_time", _dtime(0, 0)):
+            raise ApiError("VALIDATION_ERROR", "end_time must be after start_time.", 400)
+    if "mode" in data:
+        mode = str(data["mode"] or "").strip().upper()
+        if mode not in RULE_MODES:
+            raise ApiError("VALIDATION_ERROR", f"mode must be one of {', '.join(RULE_MODES)}.", 400)
+        merged["mode"] = mode
+    if "timezone" in data:
+        tz_name = str(data["timezone"] or "").strip()
+        _rule_timezone(tz_name)
+        merged["timezone"] = tz_name
+    if "effective_from" in data:
+        merged["effective_from"] = _parse_isodate(data["effective_from"], "effective_from") or _date.today()
+    if "effective_to" in data:
+        merged["effective_to"] = _parse_isodate(data["effective_to"], "effective_to")
+    if merged.get("effective_to") is not None and merged.get("effective_from") is not None \
+            and merged["effective_to"] < merged["effective_from"]:
+        raise ApiError("VALIDATION_ERROR", "effective_to must be on or after effective_from.", 400)
+    return merged
+
+
+def _rule_row(rule_id: str, teacher_id: str) -> dict:
+    row = fetchone(
+        "SELECT id::text, teacher_id::text, day_of_week, start_time, end_time, mode::text, timezone, "
+        "effective_from, effective_to, is_active FROM edutrust.availability_rules WHERE id=%s AND teacher_id=%s",
+        [rule_id, teacher_id],
+    )
+    if not row:
+        raise ApiError("RESOURCE_NOT_FOUND", "Availability rule not found.", 404)
+    return row
+
+
+def create_availability_rule(user_id: str, data: dict, request_id: str | None = None) -> dict:
+    """POST /teachers/availability/rules (API §10.3): create a recurring
+    rule and generate its concrete slots for the bounded horizon (default
+    28 days). Recorded decision: generated occurrences that overlap an
+    existing active slot are skipped and reported (the rule is still
+    created) rather than failing the whole request."""
+    teacher = current_teacher_profile(user_id)
+    fields = _validate_rule_fields(data)
+    for req in ("day_of_week", "start_time", "end_time"):
+        if req not in fields:
+            raise ApiError("VALIDATION_ERROR", f"{req} is required.", 400)
+    fields.setdefault("mode", "ONLINE")
+    fields.setdefault("timezone", "Africa/Algiers")
+    fields.setdefault("effective_from", None)
+    try:
+        slot_minutes = int(data.get("slot_duration_minutes") or SLOT_DEFAULT_MINUTES)
+    except (TypeError, ValueError):
+        raise ApiError("VALIDATION_ERROR", "slot_duration_minutes must be an integer.", 400)
+    if not 1 <= slot_minutes <= 1440:
+        raise ApiError("VALIDATION_ERROR", "slot_duration_minutes must be between 1 and 1440.", 400)
+    with tx():
+        rule = fetchone(
+            """
+            INSERT INTO edutrust.availability_rules
+              (teacher_id, day_of_week, start_time, end_time, mode, timezone, effective_from, effective_to)
+            VALUES (%s, %s, %s, %s, %s::edutrust.teaching_mode, %s, COALESCE(%s, CURRENT_DATE), %s)
+            RETURNING id::text, teacher_id::text, day_of_week, start_time, end_time, mode::text, timezone,
+                      effective_from, effective_to, is_active
+            """,
+            [teacher["id"], fields["day_of_week"], fields["start_time"], fields["end_time"],
+             fields["mode"], fields["timezone"], fields.get("effective_from"), fields.get("effective_to")],
+        )
+        frm, to = _rule_gen_bounds(rule)
+        created, skipped = _generate_rule_slots(rule, slot_minutes, frm, to)
+        # API §10 table: 'SLOT_CREATED or availability event via metadata' —
+        # one event per rule creation carrying the generation counts.
+        write_event("SLOT_CREATED", "availability_rule", rule["id"], actor_user_id=user_id,
+                    actor_role="TEACHER", request_id=request_id,
+                    metadata={"slots_generated": created, "skipped_overlaps": len(skipped)})
+    return {**rule, "slots_generated": created, "skipped_overlaps": skipped}
+
+
+def list_availability_rules(user_id: str) -> list[dict]:
+    teacher = current_teacher_profile(user_id)
+    return fetchall(
+        "SELECT id::text, teacher_id::text, day_of_week, start_time, end_time, mode::text, timezone, "
+        "effective_from, effective_to, is_active, created_at FROM edutrust.availability_rules "
+        "WHERE teacher_id=%s ORDER BY day_of_week, start_time",
+        [teacher["id"]],
+    )
+
+
+def update_availability_rule(user_id: str, rule_id: str, data: dict, request_id: str | None = None) -> dict:
+    """PATCH /teachers/availability/rules/:id (API §10.4): prospective only.
+    BOOKED slots are never touched; HELD slots remain until hold expiry or
+    cancellation; future AVAILABLE slots generated by the rule are
+    regenerated under the new parameters; the response warns when future
+    booked sessions are unaffected."""
+    teacher = current_teacher_profile(user_id)
+    with tx():
+        rule = fetchone(
+            "SELECT id::text, teacher_id::text, day_of_week, start_time, end_time, mode::text, timezone, "
+            "effective_from, effective_to, is_active FROM edutrust.availability_rules "
+            "WHERE id=%s AND teacher_id=%s FOR UPDATE",
+            [rule_id, teacher["id"]],
+        )
+        if not rule:
+            raise ApiError("RESOURCE_NOT_FOUND", "Availability rule not found.", 404)
+        merged = _validate_rule_fields(data, rule)
+        # Slot length: explicit request value, else derived from existing
+        # slots BEFORE they are regenerated away.
+        if data.get("slot_duration_minutes") is not None:
+            try:
+                slot_minutes = int(data["slot_duration_minutes"])
+            except (TypeError, ValueError):
+                raise ApiError("VALIDATION_ERROR", "slot_duration_minutes must be an integer.", 400)
+            if not 1 <= slot_minutes <= 1440:
+                raise ApiError("VALIDATION_ERROR", "slot_duration_minutes must be between 1 and 1440.", 400)
+        else:
+            slot_minutes = _rule_slot_minutes(rule)
+        future_booked = fetchone(
+            "SELECT count(*)::int AS n FROM edutrust.availability_slots "
+            "WHERE rule_id=%s AND status='BOOKED' AND starts_at >= now()",
+            [rule_id],
+        )["n"]
+        # §10.4: future AVAILABLE generated slots may be updated/cancelled —
+        # regenerate them; BOOKED/HELD are left exactly as they are.
+        execute("DELETE FROM edutrust.availability_slots WHERE rule_id=%s AND status='AVAILABLE' AND starts_at >= now()",
+                [rule_id])
+        execute(
+            "UPDATE edutrust.availability_rules SET day_of_week=%s, start_time=%s, end_time=%s, "
+            "mode=%s::edutrust.teaching_mode, timezone=%s, effective_from=%s, effective_to=%s WHERE id=%s",
+            [merged["day_of_week"], merged["start_time"], merged["end_time"], merged["mode"],
+             merged["timezone"], merged["effective_from"], merged["effective_to"], rule_id],
+        )
+        updated = dict(rule)
+        updated.update(merged)
+        frm, to = _rule_gen_bounds(updated)
+        created, skipped = _generate_rule_slots(updated, slot_minutes, frm, to)
+        write_event("SLOT_UPDATED", "availability_rule", rule_id, actor_user_id=user_id,
+                    actor_role="TEACHER", request_id=request_id,
+                    metadata={"slots_generated": created, "skipped_overlaps": len(skipped),
+                              "future_booked_kept": future_booked})
+    return {**updated, "slots_generated": created, "skipped_overlaps": skipped,
+            "future_booked_kept": future_booked,
+            "warning": "FUTURE_BOOKED_UNAFFECTED" if future_booked else None}
+
+
+def deactivate_availability_rule(user_id: str, rule_id: str, request_id: str | None = None) -> dict:
+    """DELETE /teachers/availability/rules/:id (API §10 table: 'Deactivate
+    own rule'): is_active=false; future AVAILABLE slots generated by the
+    rule are CANCELLED (§10.4 'may be updated/cancelled'); BOOKED/HELD are
+    untouched. Idempotent (re-deactivating is a no-op)."""
+    teacher = current_teacher_profile(user_id)
+    with tx():
+        rule = fetchone(
+            "SELECT id::text, teacher_id::text, is_active FROM edutrust.availability_rules "
+            "WHERE id=%s AND teacher_id=%s FOR UPDATE",
+            [rule_id, teacher["id"]],
+        )
+        if not rule:
+            raise ApiError("RESOURCE_NOT_FOUND", "Availability rule not found.", 404)
+        cancelled = 0
+        if rule["is_active"]:
+            execute("UPDATE edutrust.availability_rules SET is_active=false WHERE id=%s", [rule_id])
+            cancelled = execute(
+                "UPDATE edutrust.availability_slots SET status='CANCELLED' "
+                "WHERE rule_id=%s AND status='AVAILABLE' AND starts_at >= now()",
+                [rule_id],
+            )
+            write_event("SLOT_UPDATED", "availability_rule", rule_id, actor_user_id=user_id,
+                        actor_role="TEACHER", request_id=request_id,
+                        metadata={"deactivated": True, "future_slots_cancelled": cancelled})
+    return {"id": rule_id, "is_active": False, "future_slots_cancelled": cancelled}
+
+
+def run_slot_generation_job(user_id: str, roles: list[str], request_id: str | None = None) -> dict:
+    """POST /internal/jobs/generate-slots (R15 job 3 of 8 — Planning §11
+    'Slot generation job | Generate concrete slots from availability rules |
+    Do not alter booked slots silently'). Implemented together with the R9
+    availability-rules CRUD it draws from (API §10.3: 'Background job may
+    extend future slots').
+
+    Recorded decisions (2026-08 session instruction — most sensible defaults):
+    - Manual OPS/ADMIN trigger, same convention as jobs 1/2/5/6/7/8 (no
+      scheduler in DEV; recurring execution is R21).
+    - Rolling horizon: for every ACTIVE rule, ensure AVAILABLE slots exist
+      through today + 28 days (rule timezone), bounded by the rule's
+      effective range (API §10.3's 'bounded horizon, e.g. 4–8 weeks';
+      default 4 weeks).
+    - 'Do not alter booked slots silently': the job only INSERTS new
+      AVAILABLE slots. It never updates or deletes any existing slot;
+      candidates overlapping an active (AVAILABLE/HELD/BOOKED) slot are
+      skipped and reported (API §10.5; the DB exclusion constraint is the
+      final guard).
+    - Slot length per rule is derived (median of the rule's existing slot
+      durations; fallback 60 min — the DDL has no per-rule duration column).
+    - Idempotent: a re-run generates 0 once the horizon is populated;
+      concurrent runs serialize on the rules rows (FOR UPDATE).
+    - Audited: ADMIN_ACTION RUN_SLOT_GENERATION_JOB + ADMIN_ACCESS
+      jobs_generate_slots. No per-slot ledger events (recorded decision:
+      generation runs would otherwise bloat the event ledger weekly; the
+      rule CRUD endpoints carry the §10 SLOT_CREATED/SLOT_UPDATED events).
+    """
+    actor_role = "ADMIN" if "ADMIN" in roles else "OPS"
+    summary = {"rules_processed": 0, "slots_generated": 0, "skipped_overlaps": [], "rules_skipped": {}}
+    with tx():
+        rules = fetchall("SELECT * FROM edutrust.availability_rules WHERE is_active ORDER BY teacher_id, id FOR UPDATE")
+        for rule in rules:
+            try:
+                frm, to = _rule_gen_bounds(rule)
+            except ApiError:
+                summary["rules_skipped"]["INVALID_TIMEZONE"] = summary["rules_skipped"].get("INVALID_TIMEZONE", 0) + 1
+                continue
+            slot_minutes = _rule_slot_minutes(rule)
+            created, skipped = _generate_rule_slots(rule, slot_minutes, frm, to)
+            summary["rules_processed"] += 1
+            summary["slots_generated"] += created
+            summary["skipped_overlaps"].extend(skipped)
+    write_event("ADMIN_ACTION", "availability_rule", None, actor_user_id=user_id, actor_role=actor_role,
+                request_id=request_id,
+                metadata={"action": "RUN_SLOT_GENERATION_JOB", "job": True,
+                          "rules_processed": summary["rules_processed"],
+                          "slots_generated": summary["slots_generated"],
+                          "skipped_overlaps": len(summary["skipped_overlaps"])})
+    write_security_event("ADMIN_ACCESS", user_id=user_id, severity=2,
+                         metadata={"entity": "jobs_generate_slots", "request_id": request_id})
     return summary
 
 # ---- Vertical Slice 2 payment lifecycle services (DEV mock only) ----

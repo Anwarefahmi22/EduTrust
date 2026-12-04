@@ -130,6 +130,25 @@ def teacher_availability_block(request, slot_id: str):
     from .services import block_unblock_slot
     return Response({"data": block_unblock_slot(request.user.id, slot_id, True, (request.data or {}).get("reason"), request_id=getattr(request, "request_id", None)), "request_id": getattr(request, "request_id", None)})
 
+
+# R9 availability rules (API §10.3–10.5) — teacher-scoped recurring rules.
+@api_view(["POST", "GET"])
+@require_roles("TEACHER")
+def teacher_availability_rules(request):
+    from .services import create_availability_rule, list_availability_rules
+    if request.method == "GET":
+        return Response({"data": list_availability_rules(request.user.id), "request_id": getattr(request, "request_id", None)})
+    return Response({"data": create_availability_rule(request.user.id, request.data or {}, request_id=getattr(request, "request_id", None)), "request_id": getattr(request, "request_id", None)}, status=201)
+
+
+@api_view(["PATCH", "DELETE"])
+@require_roles("TEACHER")
+def teacher_availability_rule_detail(request, rule_id: str):
+    from .services import update_availability_rule, deactivate_availability_rule
+    if request.method == "DELETE":
+        return Response({"data": deactivate_availability_rule(request.user.id, rule_id, request_id=getattr(request, "request_id", None)), "request_id": getattr(request, "request_id", None)})
+    return Response({"data": update_availability_rule(request.user.id, rule_id, request.data or {}, request_id=getattr(request, "request_id", None)), "request_id": getattr(request, "request_id", None)})
+
 @api_view(["POST"])
 @require_roles("TEACHER")
 def teacher_availability_unblock(request, slot_id: str):
@@ -349,6 +368,19 @@ def internal_jobs_provider_reconciliation(request):
 def internal_jobs_cleanup(request):
     from .services import run_cleanup_job
     result = run_cleanup_job(request.user.id, request.user.roles, request_id=getattr(request, "request_id", None))
+    return Response({"data": result, "request_id": getattr(request, "request_id", None)})
+
+
+# R15 job 3 of 8 — Planning §11 'Slot generation job | Generate concrete
+# slots from availability rules | Do not alter booked slots silently'.
+# Manual DEV trigger (no scheduler in DEV — recurring execution is R21).
+# Insert-only extension of rule-generated slots (never alters existing
+# slots); overlaps skipped and reported. Every run audited.
+@api_view(["POST"])
+@require_roles("OPS", "ADMIN")
+def internal_jobs_generate_slots(request):
+    from .services import run_slot_generation_job
+    result = run_slot_generation_job(request.user.id, request.user.roles, request_id=getattr(request, "request_id", None))
     return Response({"data": result, "request_id": getattr(request, "request_id", None)})
 
 

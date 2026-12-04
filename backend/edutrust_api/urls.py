@@ -19,6 +19,9 @@ urlpatterns = [
     path("students/<uuid:student_id>/permissions/<uuid:permission_id>", views.students_permission_item),
     path("teachers/me", views.teachers_me),
     path("teachers/subjects", views.teacher_subjects),
+    # R9: teacher availability rules (API §10.3–10.5)
+    path("teachers/availability/rules", views.teacher_availability_rules),
+    path("teachers/availability/rules/<uuid:rule_id>", views.teacher_availability_rule_detail),
     path("teachers/availability/slots", views.teacher_availability_slots),
     path("teachers/availability/slots/<uuid:slot_id>/block", views.teacher_availability_block),
     path("teachers/availability/slots/<uuid:slot_id>/unblock", views.teacher_availability_unblock),
@@ -51,6 +54,8 @@ urlpatterns = [
     path("internal/jobs/provider-reconciliation", views.internal_jobs_provider_reconciliation),
     # R15 job 8: cleanup (Planning §11)
     path("internal/jobs/cleanup", views.internal_jobs_cleanup),
+    # R15 job 3: slot generation (Planning §11)
+    path("internal/jobs/generate-slots", views.internal_jobs_generate_slots),
     path("sessions/<uuid:session_id>", views.sessions_detail),
     path("sessions/<uuid:session_id>/start", views.sessions_start),
     path("sessions/<uuid:session_id>/complete", views.sessions_complete),
