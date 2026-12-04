@@ -339,6 +339,19 @@ def internal_jobs_provider_reconciliation(request):
     return Response({"data": result, "request_id": getattr(request, "request_id", None)})
 
 
+# R15 job 8 of 8 — Planning §11 'Cleanup job | Expire idempotency keys /
+# sessions per policy | Preserve audit/ledger history'.
+# Manual DEV trigger (no scheduler in DEV — recurring execution is R21).
+# Deletes only expired api_idempotency_keys / auth_sessions rows; the
+# audit/ledger tables are never touched. Every run audited.
+@api_view(["POST"])
+@require_roles("OPS", "ADMIN")
+def internal_jobs_cleanup(request):
+    from .services import run_cleanup_job
+    result = run_cleanup_job(request.user.id, request.user.roles, request_id=getattr(request, "request_id", None))
+    return Response({"data": result, "request_id": getattr(request, "request_id", None)})
+
+
 # ---- R10 (VS10 plan candidate) User status admin — Architecture API 21.6 ----
 # POST /admin/users/:id/suspend | reactivate — ADMIN only. Suspended users are
 # rejected by JWTAuthentication on every authenticated request (immediate

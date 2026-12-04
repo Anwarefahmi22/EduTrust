@@ -373,7 +373,7 @@ def _idempotency_begin(scope: str, actor_user_id: str, key: str | None, request_
         raise ApiError("IDEMPOTENCY_KEY_REQUIRED", "Idempotency-Key header is required.", 400)
     actor_key = f"user:{actor_user_id}"
     existing = fetchone(
-        "SELECT id::text, request_hash, status::text, response_status, response_body, resource_id::text FROM edutrust.api_idempotency_keys WHERE scope=%s AND actor_key=%s AND idempotency_key=%s FOR UPDATE",
+        "SELECT id::text, request_hash, status::text, response_status, response_body, resource_id::text, expires_at FROM edutrust.api_idempotency_keys WHERE scope=%s AND actor_key=%s AND idempotency_key=%s FOR UPDATE",
         [scope, actor_key, key],
     )
     if existing:
@@ -383,11 +383,20 @@ def _idempotency_begin(scope: str, actor_user_id: str, key: str | None, request_
             if isinstance(existing.get("response_body"), str):
                 existing["response_body"] = __import__('json').loads(existing["response_body"])
             return existing
-        raise ApiError("IDEMPOTENCY_REQUEST_PROCESSING", "This request is already processing.", 409)
+        # Stuck-lock reclaim (R15 job 8): a PROCESSING/FAILED row whose
+        # retention window (expires_at, 24h default) has passed belongs to an
+        # attempt that never completed (crash / lost response). The row lock
+        # is held by THIS transaction, so no live attempt owns it — delete
+        # the stale row and fall through to a fresh insert instead of
+        # blocking the key forever with IDEMPOTENCY_REQUEST_PROCESSING.
+        if existing["status"] in ("PROCESSING", "FAILED") and existing["expires_at"] <= timezone.now():
+            execute("DELETE FROM edutrust.api_idempotency_keys WHERE id=%s", [existing["id"]])
+        else:
+            raise ApiError("IDEMPOTENCY_REQUEST_PROCESSING", "This request is already processing.", 409)
     fetchone(
         """
-        INSERT INTO edutrust.api_idempotency_keys (scope, idempotency_key, actor_user_id, actor_key, request_method, request_path, request_hash)
-        VALUES (%s, %s, %s, %s, 'POST', %s, %s)
+        INSERT INTO edutrust.api_idempotency_keys (scope, idempotency_key, actor_user_id, actor_key, request_method, request_path, request_hash, locked_until)
+        VALUES (%s, %s, %s, %s, 'POST', %s, %s, now() + interval '24 hours')
         RETURNING id::text
         """,
         [scope, key, actor_user_id, actor_key, path, request_hash],
@@ -1112,6 +1121,100 @@ def run_provider_reconciliation_job(user_id: str, roles: list[str], request_id: 
                                            mismatches["payment"] + mismatches["refund"] + mismatches["payout"]][:20]})
     write_security_event("ADMIN_ACCESS", user_id=user_id, severity=2,
                          metadata={"entity": "jobs_provider_reconciliation", "request_id": request_id})
+    return summary
+
+
+def run_cleanup_job(user_id: str, roles: list[str], request_id: str | None = None) -> dict:
+    """POST /internal/jobs/cleanup (R15 job 8 of 8 — Planning §11 'Cleanup
+    job | Expire idempotency keys / sessions per policy | Preserve
+    audit/ledger history').
+
+    Recorded decisions (2026-08 session instruction — most sensible defaults):
+    - Manual OPS/ADMIN trigger, same convention as jobs 1/2/5/6/7 (no
+      scheduler in DEV; recurring execution is R21).
+    - RETENTION POLICY (the schema already encodes it): idempotency keys
+      expire at `expires_at` (NOT NULL, default now()+24h); auth sessions
+      expire at `expires_at` (refresh-token TTL). Rows past `expires_at`
+      are DELETEd — deletion is the expiry mechanism (the v1.3 lifecycle
+      trigger allows retention-only updates on terminal rows and does not
+      guard DELETE; no FK references either table).
+    - 'Preserve audit/ledger history': ONLY api_idempotency_keys and
+      auth_sessions are touched. event_ledger, security_events and the
+      ledger tables are never modified by this job.
+    - Stuck PROCESSING keys (the 'locked_until never set' defect): a
+      PROCESSING row past `expires_at` is an attempt that never completed
+      (crash / lost response) and would block its key forever. Two layers
+      fix it: (1) `_idempotency_begin` now reclaims an expired
+      PROCESSING/FAILED row on next use of the key (delete + fresh insert,
+      under the row lock); (2) this job deletes expired rows of every
+      status, counting the stuck PROCESSING subset separately. New key
+      inserts now also populate `locked_until` (= expires_at) so the
+      column is no longer never-set; `expires_at` remains the authority.
+    - Auth sessions: only expired rows are deleted. Revoked-but-unexpired
+      rows are kept (they are the revocation record); deleting an expired
+      row is behavior-identical for auth (missing row and revoked row both
+      fail as SESSION_REVOKED / AUTH_INVALID_REFRESH_TOKEN).
+    - Batched deletes (1000/batch) to bound lock time; idempotent (a
+      re-run deletes 0); every run audited (ADMIN_ACTION
+      RUN_CLEANUP_JOB + ADMIN_ACCESS jobs_cleanup).
+    """
+    actor_role = "ADMIN" if "ADMIN" in roles else "OPS"
+    BATCH = 1000
+    with tx():
+        # --- idempotency keys: expired rows of every status ---
+        idem_total = 0
+        idem_by_status: dict[str, int] = {}
+        while True:
+            rows = fetchall(
+                """
+                DELETE FROM edutrust.api_idempotency_keys
+                WHERE id IN (SELECT id FROM edutrust.api_idempotency_keys
+                             WHERE expires_at <= now() LIMIT %s)
+                RETURNING status::text
+                """,
+                [BATCH],
+            )
+            if not rows:
+                break
+            for row in rows:
+                idem_by_status[row["status"]] = idem_by_status.get(row["status"], 0) + 1
+            idem_total += len(rows)
+            if len(rows) < BATCH:
+                break
+        # --- auth sessions: expired rows only ---
+        auth_total = 0
+        auth_revoked = 0
+        while True:
+            rows = fetchall(
+                """
+                DELETE FROM edutrust.auth_sessions
+                WHERE id IN (SELECT id FROM edutrust.auth_sessions
+                             WHERE expires_at <= now() LIMIT %s)
+                RETURNING revoked_at IS NOT NULL AS was_revoked
+                """,
+                [BATCH],
+            )
+            if not rows:
+                break
+            auth_total += len(rows)
+            auth_revoked += sum(1 for row in rows if row["was_revoked"])
+            if len(rows) < BATCH:
+                break
+    summary = {
+        "idempotency_keys_expired": idem_total,
+        "idempotency_keys_by_status": idem_by_status,
+        "stuck_processing_reclaimed": idem_by_status.get("PROCESSING", 0),
+        "auth_sessions_expired": auth_total,
+        "auth_sessions_revoked_expired": auth_revoked,
+    }
+    write_event("ADMIN_ACTION", "auth_session", None, actor_user_id=user_id, actor_role=actor_role,
+                request_id=request_id,
+                metadata={"action": "RUN_CLEANUP_JOB", "job": True,
+                          "idempotency_keys_expired": idem_total,
+                          "stuck_processing_reclaimed": summary["stuck_processing_reclaimed"],
+                          "auth_sessions_expired": auth_total})
+    write_security_event("ADMIN_ACCESS", user_id=user_id, severity=2,
+                         metadata={"entity": "jobs_cleanup", "request_id": request_id})
     return summary
 
 # ---- Vertical Slice 2 payment lifecycle services (DEV mock only) ----

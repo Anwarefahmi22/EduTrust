@@ -310,6 +310,14 @@ export default function AdminDashboardShell() {
       addLog(`Provider-reconciliation job: ${d.total_mismatches ?? 0} mismatch(es) — access audited`)
     } catch (e: any) { setJobResult(`Provider-reconciliation job rejected: ${e.message}`); addLog(`Provider-reconciliation job rejected: ${e.message}`) }
   }
+  async function runCleanupJob() {
+    try {
+      const res: any = await apiPost('/api/v1/internal/jobs/cleanup', {}, token)
+      const d = res.data || {}
+      setJobResult(`Cleanup: ${d.idempotency_keys_expired ?? 0} expired idempotency key(s) deleted (${d.stuck_processing_reclaimed ?? 0} stuck PROCESSING reclaimed), ${d.auth_sessions_expired ?? 0} expired auth session(s) deleted — audit/ledger history preserved`)
+      addLog(`Cleanup job: ${d.idempotency_keys_expired ?? 0} key(s) / ${d.auth_sessions_expired ?? 0} session(s) expired — access audited`)
+    } catch (e: any) { setJobResult(`Cleanup job rejected: ${e.message}`); addLog(`Cleanup job rejected: ${e.message}`) }
+  }
 
   return <>
     <section className="card"><span className="badge warning">Admin / OPS shell</span><h1>Admin Dashboard</h1><p className="muted">Admin users are seeded/created outside public registration. Sensitive access is logged.</p></section>
@@ -508,7 +516,7 @@ export default function AdminDashboardShell() {
       {suspResult && <p className="muted">{suspResult}</p>}
     </section>
     <section className="card"><span className="badge warning">R15 — Background jobs (DEV triggers)</span><h2>Jobs</h2>
-      <p className="muted">Manual OPS/ADMIN triggers for the Planning §11 background jobs (no scheduler in DEV — recurring execution is R21 infrastructure). Each run is idempotent and safe to retry, and audited (ADMIN_ACTION + ADMIN_ACCESS).</p>
+      <p className="muted">Manual OPS/ADMIN triggers for the Planning §11 background jobs (no scheduler in DEV — recurring execution is R21 infrastructure). Each run is idempotent and safe to retry, and audited (ADMIN_ACTION + ADMIN_ACCESS). 6 of the 8 jobs are triggered here (job 4 notification dispatch lives at <code>/internal/notifications/send-pending</code>; job 3 slot generation is blocked on R9).</p>
       <p><b>Hold expiry</b> — expire HELD bookings past their <code>hold_expires_at</code> and release their slots (PAYMENT_PENDING bookings are out of scope — separate payment-timeout job).</p>
       <button onClick={runHoldExpiryJob} disabled={!token}>Expire held bookings</button>
       <br/><br/>
@@ -523,6 +531,9 @@ export default function AdminDashboardShell() {
       <br/><br/>
       <p><b>Provider reconciliation</b> — cross-check the stored payment / refund / payout states against the stored provider proof (PROCESSED provider events; payout <code>provider_reference</code>). Verification only — it reports mismatches but makes no state changes; corrections stay the manual paths (job 2 for stale open payments, refund reconcile, manual payout processing).</p>
       <button onClick={runProviderReconciliationJob} disabled={!token}>Run provider reconciliation</button>
+      <br/><br/>
+      <p><b>Cleanup</b> — expire idempotency keys and auth sessions past their <code>expires_at</code> retention (24h keys; refresh-token TTL sessions), including stuck PROCESSING keys whose attempt never completed. Audit/ledger history is never touched.</p>
+      <button onClick={runCleanupJob} disabled={!token}>Run cleanup</button>
       {jobResult && <p className="muted">{jobResult}</p>}
     </section>
     {payDetail && <section className="card"><span className="badge info">Redacted drilldown — access audited</span><h2>Payment detail {payDetailFor}</h2>

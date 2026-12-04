@@ -49,6 +49,8 @@ urlpatterns = [
     path("internal/jobs/payout-eligibility", views.internal_jobs_payout_eligibility),
     # R15 job 7: provider reconciliation (Planning §11)
     path("internal/jobs/provider-reconciliation", views.internal_jobs_provider_reconciliation),
+    # R15 job 8: cleanup (Planning §11)
+    path("internal/jobs/cleanup", views.internal_jobs_cleanup),
     path("sessions/<uuid:session_id>", views.sessions_detail),
     path("sessions/<uuid:session_id>/start", views.sessions_start),
     path("sessions/<uuid:session_id>/complete", views.sessions_complete),
