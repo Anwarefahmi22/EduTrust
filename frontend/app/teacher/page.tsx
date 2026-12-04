@@ -121,6 +121,19 @@ export default function TeacherDashboardShell() {
     } catch (e: any) { addLog(`Dispute detail rejected: ${e.message}`) }
   }
 
+  // R2 dispute completion (plan P5): the opener cancels their own OPEN dispute
+  // (API enforces opener-or-ADMIN; SAFETY disputes are never cancellable).
+  async function cancelDispute(id: string) {
+    const reason = window.prompt('Cancellation reason (min 3 chars) — e.g. "Matter resolved directly with the parent."')
+    if (!reason || reason.trim().length < 3) { addLog('Cancel needs a reason (min 3 chars)'); return }
+    try {
+      await apiPost(`/api/v1/disputes/${id}/cancel`, { reason: reason.trim() }, token, `disp-cancel-${crypto.randomUUID()}`)
+      addLog(`Dispute ${id} cancelled`)
+      await loadMyDisputes()
+      await viewDispute(id)
+    } catch (e: any) { addLog(`Cancel rejected: ${e.message}`) }
+  }
+
   async function loadMyPayouts() {
     const res: any = await apiGet('/api/v1/teacher/payouts', token)
     setMyPayouts(res.data || [])
@@ -454,6 +467,9 @@ export default function TeacherDashboardShell() {
         <h3>Dispute {disputeDetail.status} — {disputeDetail.category}</h3>
         <p className="muted">{disputeDetail.description || 'no description'}</p>
         {disputeDetail.resolution && <p><b>Resolution:</b> {disputeDetail.resolution}</p>}
+        {disputeDetail.status === 'OPEN' && disputeDetail.category !== 'SAFETY' && (
+          <button onClick={() => cancelDispute(disputeDetail.id)}>Cancel this dispute (opener only, reason required)</button>
+        )}
       </div>}
     </section>
     <section className="card"><span className="badge success">VS5 — Payouts</span><h2>My Payouts</h2>

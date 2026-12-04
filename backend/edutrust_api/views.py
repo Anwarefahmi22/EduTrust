@@ -756,6 +756,24 @@ def admin_disputes_resolve(request, dispute_id: str):
     return Response({"data": data, "request_id": getattr(request, "request_id", None)})
 
 
+# ---- R2 dispute completion (plan P5 decided) ----
+
+@api_view(["POST"])
+@require_roles("OPS", "ADMIN")
+def admin_disputes_review(request, dispute_id: str):
+    from .services import review_dispute
+    data = review_dispute(request.user.id, request.user.roles, dispute_id, request.headers.get("Idempotency-Key"), request_id=getattr(request, "request_id", None))
+    return Response({"data": data, "request_id": getattr(request, "request_id", None)})
+
+
+@api_view(["POST"])
+@require_roles("PARENT", "TEACHER", "ADMIN")
+def disputes_cancel(request, dispute_id: str):
+    from .services import cancel_dispute
+    data = cancel_dispute(request.user.id, request.user.roles, dispute_id, request.data or {}, request.headers.get("Idempotency-Key"), request_id=getattr(request, "request_id", None))
+    return Response({"data": data, "request_id": getattr(request, "request_id", None)})
+
+
 @api_view(["GET"])
 @require_roles("SUPPORT", "OPS", "ADMIN")
 def admin_disputes(request):

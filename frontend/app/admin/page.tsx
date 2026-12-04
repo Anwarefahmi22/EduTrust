@@ -54,6 +54,8 @@ export default function AdminDashboardShell() {
   const [dRefundAmount, setDRefundAmount] = useState('')
   const [dResolveTarget, setDResolveTarget] = useState('')
   const [dResolveResult, setDResolveResult] = useState('')
+  const [dOutcome, setDOutcome] = useState('RESOLVED')
+  const [dTargetUid, setDTargetUid] = useState('')
   // Frontend Flow Audit — admin: session/report viewer (dispute workflow) + ledger reads
   const [sessionRows, setSessionRows] = useState<any[]>([])
   const [viewerSessionId, setViewerSessionId] = useState('')
@@ -202,7 +204,7 @@ export default function AdminDashboardShell() {
     } catch (e: any) { setRefundResult(`${action} rejected: ${e.message}`); addLog(`Refund ${action} rejected: ${e.message}`) }
   }
 
-  const DISPUTE_ACTIONS = ['NO_ACTION', 'WARNING', 'FULL_REFUND', 'PARTIAL_REFUND', 'PAYOUT_BLOCKED', 'PAYOUT_RELEASED', 'TEACHER_NO_SHOW_CONFIRMED', 'STUDENT_NO_SHOW_CONFIRMED', 'REPORT_CORRECTION_REQUIRED']
+  const DISPUTE_ACTIONS = ['NO_ACTION', 'WARNING', 'FULL_REFUND', 'PARTIAL_REFUND', 'PAYOUT_BLOCKED', 'PAYOUT_RELEASED', 'TEACHER_NO_SHOW_CONFIRMED', 'STUDENT_NO_SHOW_CONFIRMED', 'REPORT_CORRECTION_REQUIRED', 'ACCOUNT_SUSPENSION_RECOMMENDED', 'ACCOUNT_SUSPENDED']
   async function loadAdminDisputes() {
     const qs = dStatusFilter ? `?status=${encodeURIComponent(dStatusFilter)}` : ''
     const res: any = await apiGet(`/api/v1/admin/disputes${qs}`, token)
@@ -215,17 +217,34 @@ export default function AdminDashboardShell() {
     if (!dResolution.trim()) { setDResolveResult('Enter a resolution (required, min 3 chars)'); return }
     if (!dAction) { setDResolveResult('Select a resolution action'); return }
     const body: any = { resolution: dResolution.trim(), action: dAction }
+    if (dOutcome === 'REJECTED') {
+      if (dAction && dAction !== 'NO_ACTION') { setDResolveResult('REJECTED outcome requires action NO_ACTION (no consequences)'); return }
+      body.action = 'NO_ACTION'
+      body.outcome = 'REJECTED'
+    }
     if (dAction === 'FULL_REFUND' || dAction === 'PARTIAL_REFUND') {
       if (!dRefundAmount.trim()) { setDResolveResult('Enter the refund_amount for refund actions'); return }
       body.refund_amount = dRefundAmount.trim()
     }
+    if (dAction === 'ACCOUNT_SUSPENDED' || dAction === 'ACCOUNT_SUSPENSION_RECOMMENDED') {
+      if (dTargetUid.trim()) body.target_user_id = dTargetUid.trim()
+    }
     try {
       const res: any = await apiPost(`/api/v1/admin/disputes/${target}/resolve`, body, token, `dispute-${crypto.randomUUID()}`)
       const r = res.data.refund
-      setDResolveResult(`Resolved (${dAction}) → RESOLVED${r ? ` · refund ${r.refund_id} ${r.status} — next: approve it with allocation in the Refunds section (two-step, P1)` : ''}`)
-      addLog(`Dispute ${target} resolved: ${dAction}${r ? ` → refund ${r.refund_id}` : ''}`)
+      setDResolveResult(`Resolved (${dOutcome === 'REJECTED' ? 'REJECTED' : dAction}) → ${dOutcome === 'REJECTED' ? 'REJECTED' : 'RESOLVED'}${r ? ` · refund ${r.refund_id} ${r.status} — next: approve it with allocation in the Refunds section (two-step, P1)` : ''}`)
+      addLog(`Dispute ${target} resolved: ${dOutcome === 'REJECTED' ? 'REJECTED' : dAction}${r ? ` → refund ${r.refund_id}` : ''}`)
       loadAdminDisputes()
     } catch (e: any) { setDResolveResult(`Resolve rejected: ${e.message}`); addLog(`Dispute resolve rejected: ${e.message}`) }
+  }
+
+  // R2 dispute completion (plan P5): OPEN -> UNDER_REVIEW (self-assignment).
+  async function reviewDispute(did: string) {
+    try {
+      await apiPost(`/api/v1/admin/disputes/${did}/review`, {}, token, `dispute-review-${crypto.randomUUID()}`)
+      addLog(`Dispute ${did} → UNDER_REVIEW (assigned to you)`)
+      loadAdminDisputes()
+    } catch (e: any) { setDResolveResult(`Review rejected: ${e.message}`); addLog(`Dispute review rejected: ${e.message}`) }
   }
 
   // A-49 Booking Monitoring: filterable table (status), booking/payment/session/
@@ -498,20 +517,26 @@ export default function AdminDashboardShell() {
       <ul>{adminDisputes.map(d => (
         <li key={d.id}>{d.category} · <b>{d.status}</b> · p{d.priority} — {d.teacher_public_name || ''} / {d.student_display_name || ''} — {(d.description || '').slice(0, 80)}
           {(d.status === 'OPEN' || d.status === 'UNDER_REVIEW') && <label style={{marginLeft:8}}><input type="radio" name="dresolve" checked={dResolveTarget === d.id} onChange={() => setDResolveTarget(d.id)}/> resolve</label>}
+          {d.status === 'OPEN' && <button style={{marginLeft:6,padding:'2px 8px'}} onClick={() => reviewDispute(d.id)}>review → UNDER_REVIEW</button>}
           {d.resolution ? <div className="muted">resolution ({d.assigned_admin_user_id ? 'audited' : ''}): {d.resolution}{(d.linked_refunds || []).map((r: any) => ` · refund ${r.refund_id} ${r.status}`)}</div> : null}
         </li>
       ))}</ul>
-      <h3>Resolve (RESOLVED path — CORE)</h3>
+      <h3>Resolve (RESOLVED / REJECTED paths)</h3>
       <input placeholder="resolution text (required)" value={dResolution} onChange={e=>setDResolution(e.target.value)} style={{width:'100%',padding:8}}/>
+      <select value={dOutcome} onChange={e=>setDOutcome(e.target.value)} style={{padding:8}}>
+        <option value="RESOLVED">outcome: RESOLVED</option>
+        <option value="REJECTED">outcome: REJECTED (claim invalid — action NO_ACTION)</option>
+      </select>
       <select value={dAction} onChange={e=>setDAction(e.target.value)} style={{padding:8}}>
         <option value="">action…</option>
         {DISPUTE_ACTIONS.map(a=><option key={a} value={a}>{a}</option>)}
       </select>
       {(dAction === 'FULL_REFUND' || dAction === 'PARTIAL_REFUND') && <input placeholder="refund_amount (FULL = payment amount; PARTIAL < payment amount)" value={dRefundAmount} onChange={e=>setDRefundAmount(e.target.value)} style={{width:320,padding:8}}/>}
+      {(dAction === 'ACCOUNT_SUSPENDED' || dAction === 'ACCOUNT_SUSPENSION_RECOMMENDED') && <input placeholder="target_user_id (optional — defaults to the non-opener party)" value={dTargetUid} onChange={e=>setDTargetUid(e.target.value)} style={{width:360,padding:8}}/>}
       <br/><br/>
       <button onClick={resolveDispute} disabled={!token}>Resolve dispute</button>
       {dResolveResult && <p className="muted">{dResolveResult}</p>}
-      <p className="muted">OPS/ADMIN only (SAFETY disputes and full refund after a completed session require ADMIN). Refund actions are two-step: this creates the refund REQUESTED; approval with allocation happens in the Refunds section above. REJECTED/CANCELLED outcomes and account actions are not part of VS9 (deferred). All actions audited (ADMIN_ACTION + DISPUTE_RESOLVED); list reads audited.</p>
+      <p className="muted">OPS/ADMIN only (SAFETY disputes and full refund after a completed session require ADMIN; ACCOUNT_SUSPENDED is ADMIN-only). Refund actions are two-step: this creates the refund REQUESTED; approval with allocation happens in the Refunds section above. R2 completion: review assigns the dispute to you (UNDER_REVIEW); REJECTED stores the reason with no consequences; account actions recommend (record-only) or suspend (R10 primitive, target defaults to the non-opener party). Opener-side CANCEL lives on the parent/teacher dashboards (opener or ADMIN, never SAFETY). All actions audited (ADMIN_ACTION + DISPUTE_RESOLVED); list reads audited.</p>
     </section>
     <section className="card"><span className="badge warning">A-49 — Booking Monitoring</span><h2>Booking Monitoring</h2>
       <p className="muted">Filterable monitoring table (booking / payment / session / dispute). The dispute column shows the ACTIVE dispute only (OPEN / UNDER_REVIEW).</p>

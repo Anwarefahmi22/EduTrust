@@ -2697,6 +2697,11 @@ _IN_APP_COPY = {
     "DISPUTE_RESOLVED": "Dispute resolved",
     "BOOKING_CANCELLED": "Booking cancelled",
     "BOOKING_RESCHEDULED": "Booking rescheduled",
+    # R2 dispute completion (P5/P6 decided).
+    "DISPUTE_REJECTED": "Dispute rejected",
+    "DISPUTE_UNDER_REVIEW": "Dispute under review",
+    "DISPUTE_CANCELLED": "Dispute cancelled",
+    "ACCOUNT_SUSPENSION_RECOMMENDED": "Account suspension recommended",
 }
 
 _EVENT_TYPE_ENUM_VALUES = frozenset({
@@ -3767,7 +3772,11 @@ def open_dispute(user_id: str, roles: list[str], data: dict, idempotency_key: st
         write_event(
             "DISPUTE_OPENED", "dispute", dispute["id"],
             actor_user_id=user_id, actor_role="PARENT" if "PARENT" in roles else "TEACHER", request_id=request_id,
-            metadata={"category": category, "priority": priority_value, "booking_id": refs["booking_id"], "session_id": session_id, "payment_id": payment_id, "overlay_only": True},
+            metadata={"category": category, "priority": priority_value, "booking_id": refs["booking_id"], "session_id": session_id, "payment_id": payment_id, "overlay_only": True,
+                      # R2 (plan P7 decided): API §19.3 evidence[] stays accept-and-
+                      # ignore (no column in the frozen schema), but the count is
+                      # recorded in the opening event for audit visibility.
+                      "evidence_count": len(data.get("evidence") or [])},
         )
         # R12 extension: OPS/ADMIN triage notified in-app (same tx).
         _notify_ops_admin_all("DISPUTE_OPENED", "dispute", dispute["id"])
@@ -5346,12 +5355,15 @@ DISPUTE_RESOLVE_ACTIONS = {
     "PAYOUT_BLOCKED", "PAYOUT_RELEASED",
     "TEACHER_NO_SHOW_CONFIRMED", "STUDENT_NO_SHOW_CONFIRMED",
     "REPORT_CORRECTION_REQUIRED",
+    # R2 (plan P6 decided): the two account actions (SM §11.4).
+    "ACCOUNT_SUSPENSION_RECOMMENDED", "ACCOUNT_SUSPENDED",
 }
 DISPUTE_REFUND_ACTIONS = {"FULL_REFUND", "PARTIAL_REFUND"}
 DISPUTE_NOSHOW_ACTIONS = {
     "TEACHER_NO_SHOW_CONFIRMED": "TEACHER",
     "STUDENT_NO_SHOW_CONFIRMED": "STUDENT",
 }
+DISPUTE_ACCOUNT_ACTIONS = {"ACCOUNT_SUSPENSION_RECOMMENDED", "ACCOUNT_SUSPENDED"}
 DISPUTE_RESOLVABLE_STATUSES = ("OPEN", "UNDER_REVIEW")
 
 
@@ -5419,15 +5431,31 @@ def resolve_dispute(user_id: str, roles: list[str], dispute_id: str, data: dict,
     actor_role = "ADMIN" if "ADMIN" in roles else "OPS"
     resolution = str(data.get("resolution") or "").strip()
     action = str(data.get("action") or "").upper()
+    outcome = str(data.get("outcome") or "RESOLVED").upper()
     refund_amount_raw = data.get("refund_amount")
     account_action = data.get("account_action")
+    target_user_id = str(data.get("target_user_id")) if data.get("target_user_id") is not None else None
+    if outcome not in ("RESOLVED", "REJECTED"):
+        raise ApiError("VALIDATION_ERROR", "outcome must be RESOLVED or REJECTED.", 400, {"field": "outcome"})
     if action not in DISPUTE_RESOLVE_ACTIONS:
         raise ApiError("VALIDATION_ERROR", f"action must be one of {sorted(DISPUTE_RESOLVE_ACTIONS)}.", 400, {"actions": sorted(DISPUTE_RESOLVE_ACTIONS)})
     if len(resolution) < 3:
         raise ApiError("VALIDATION_ERROR", "resolution must be at least 3 characters.", 400)
-    # Account actions are excluded from VS9 (R10 spec UNKNOWN) — never interpreted.
+    # R2 (plan P6 decided): account_action is accepted only as a mirror of
+    # action (API §19.4 carries both fields; action is operative).
     if account_action is not None:
-        raise ApiError("VALIDATION_ERROR", "account_action is not supported in this slice (account actions are deferred).", 400)
+        account_action = str(account_action).upper()
+        if account_action not in DISPUTE_ACCOUNT_ACTIONS or account_action != action:
+            raise ApiError("VALIDATION_ERROR", "account_action must match action and be one of the account actions.", 400, {"field": "account_action"})
+    if outcome == "REJECTED":
+        # SM §11.3 row 4: claim invalid or insufficient evidence — reason
+        # recorded, no consequences (R2/plan P5 decided).
+        if action != "NO_ACTION":
+            raise ApiError("VALIDATION_ERROR", "REJECTED outcome requires action NO_ACTION.", 400, {"field": "action"})
+        if refund_amount_raw is not None:
+            raise ApiError("VALIDATION_ERROR", "refund_amount is not valid for a REJECTED outcome.", 400)
+        if account_action is not None or target_user_id is not None:
+            raise ApiError("VALIDATION_ERROR", "account actions are not valid for a REJECTED outcome.", 400)
     refund_amount = None
     if action in DISPUTE_REFUND_ACTIONS:
         refund_amount = _refund_amount(refund_amount_raw, "refund_amount")
@@ -5438,8 +5466,10 @@ def resolve_dispute(user_id: str, roles: list[str], dispute_id: str, data: dict,
         "dispute_id": str(dispute_id),
         "resolution": resolution,
         "action": action,
+        "outcome": outcome,
         "refund_amount": str(refund_amount) if refund_amount is not None else None,
-        "account_action": None,
+        "account_action": account_action,
+        "target_user_id": target_user_id,
     }
     request_hash = hashlib.sha256(json.dumps(canonical, sort_keys=True).encode()).hexdigest()
     with tx():
@@ -5452,6 +5482,36 @@ def resolve_dispute(user_id: str, roles: list[str], dispute_id: str, data: dict,
         # P4: SAFETY disputes require ADMIN (API 19.4).
         if dispute["category"] == "SAFETY" and "ADMIN" not in roles:
             raise ApiError("FORBIDDEN", "SAFETY disputes require ADMIN authority to resolve.", 403)
+        # R2 (plan P6 decided): account actions (SM §11.4 ACCOUNT_SUSPENSION_RECOMMENDED /
+        # ACCOUNT_SUSPENDED). Target defaults to the dispute's non-opener party and may be
+        # overridden with target_user_id — restricted to the two booking parties.
+        account_target = None
+        if action in DISPUTE_ACCOUNT_ACTIONS:
+            parties = fetchone(
+                """
+                SELECT pp.user_id::text AS parent_user_id, tp.user_id::text AS teacher_user_id
+                FROM edutrust.bookings b
+                JOIN edutrust.parent_profiles pp ON pp.id=b.parent_id
+                JOIN edutrust.teacher_profiles tp ON tp.id=b.teacher_id
+                WHERE b.id=%s
+                """,
+                [dispute["booking_id"]],
+            )
+            candidates = {parties["parent_user_id"], parties["teacher_user_id"]}
+            if target_user_id is None:
+                account_target = next(
+                    (u for u in (parties["teacher_user_id"], parties["parent_user_id"]) if u != dispute["opened_by_user_id"]),
+                    parties["teacher_user_id"],
+                )
+            elif target_user_id in candidates:
+                account_target = target_user_id
+            else:
+                raise ApiError("VALIDATION_ERROR", "target_user_id must be one of the dispute's parties.", 400, {"field": "target_user_id"})
+            if action == "ACCOUNT_SUSPENDED":
+                # SM §18.2 / matrix: suspend user is ADMIN-only (R10 primitive).
+                if "ADMIN" not in roles:
+                    raise ApiError("FORBIDDEN", "ACCOUNT_SUSPENDED requires ADMIN authority.", 403)
+                suspend_user(user_id, roles, account_target, resolution, request_id=request_id)
         # Session lock BEFORE payment (lock-order refinement, plan section 19).
         session_row = None
         if dispute["session_id"]:
@@ -5489,20 +5549,116 @@ def resolve_dispute(user_id: str, roles: list[str], dispute_id: str, data: dict,
             refund_id = refund_resp["refund"]["refund_id"]
             refund_detail = refund_resp["refund"]
         execute(
-            "UPDATE edutrust.disputes SET status='RESOLVED', resolution=%s, resolved_at=now(), assigned_admin_user_id=%s, updated_at=now() WHERE id=%s",
-            [resolution, user_id, dispute_id],
+            "UPDATE edutrust.disputes SET status=%s, resolution=%s, resolved_at=now(), assigned_admin_user_id=%s, updated_at=now() WHERE id=%s",
+            [outcome, resolution, user_id, dispute_id],
         )
         write_event("DISPUTE_RESOLVED", "dispute", dispute_id, actor_user_id=user_id, actor_role=actor_role,
-                    request_id=request_id, metadata={"action": action, "refund_id": refund_id, "account_action": None})
+                    request_id=request_id, metadata={"action": action, "outcome": outcome, "refund_id": refund_id,
+                                                     "account_action": action if action in DISPUTE_ACCOUNT_ACTIONS else None,
+                                                     "account_target_user_id": account_target})
         write_event("ADMIN_ACTION", "dispute", dispute_id, actor_user_id=user_id, actor_role=actor_role,
-                    request_id=request_id, metadata={"action": f"DISPUTE_RESOLVED:{action}", "dispute_id": dispute_id, "refund_id": refund_id, "request_id": request_id})
-        # R12 extension: the dispute opener is notified in-app (same tx).
-        _notify_dispute_resolved(dispute_id)
+                    request_id=request_id, metadata={"action": f"DISPUTE_{outcome}:{action}", "dispute_id": dispute_id, "refund_id": refund_id, "request_id": request_id})
+        # R12/R2: the dispute opener is notified in-app (same tx); REJECTED gets
+        # its own copy (SM §11.3 row 4 notification); account recommendations
+        # notify OPS/ADMIN triage (row 6/7 notification).
+        if outcome == "REJECTED":
+            _notify_in_app(dispute["opened_by_user_id"], "DISPUTE_REJECTED", "dispute", dispute_id)
+        else:
+            _notify_dispute_resolved(dispute_id)
+        if action == "ACCOUNT_SUSPENSION_RECOMMENDED":
+            _notify_ops_admin_all("ACCOUNT_SUSPENSION_RECOMMENDED", "dispute", dispute_id)
         response = {"dispute": _dispute_detail_payload(dispute_id)}
         if refund_detail is not None:
             response["refund"] = refund_detail
         _idempotency_complete("dispute_resolve", user_id, idempotency_key, 200, response, "dispute", dispute_id)
     return response
+
+
+def review_dispute(user_id: str, roles: list[str], dispute_id: str, idempotency_key: str | None, request_id: str | None = None) -> dict:
+    """R2 (plan P5 decided) — OPEN → UNDER_REVIEW (SM §11.3 row 2: 'Admin
+    review action', 'Dispute assigned'). Recorded decision: the acting
+    OPS/ADMIN user self-assigns (`assigned_admin_user_id` = actor) — no
+    contract exposes an assignee parameter and the column is single-valued.
+    From OPEN only (row 2). Event ADMIN_ACTION (row 2). Notification: opener
+    'Dispute under review' (row 2 'Status update'). Idempotency-Key optional
+    (SM 'Recommended'), enforced for replay when present (open_dispute
+    precedent)."""
+    import json
+    dispute_id = str(dispute_id)
+    actor_role = "ADMIN" if "ADMIN" in roles else "OPS"
+    request_hash = hashlib.sha256(json.dumps({"dispute_id": dispute_id}, sort_keys=True).encode()).hexdigest()
+    with tx():
+        replay = None
+        if idempotency_key:
+            replay = _idempotency_begin("dispute_review", user_id, idempotency_key, request_hash, f"/api/v1/admin/disputes/{dispute_id}/review")
+        if replay:
+            return replay["response_body"]
+        dispute = _dispute_resolve_row_for_update(dispute_id)
+        if dispute["status"] != "OPEN":
+            raise ApiError("DISPUTE_INVALID_STATE", f"Dispute must be OPEN to start review (current: {dispute['status']}).", 409, {"dispute_status": dispute["status"]})
+        execute(
+            "UPDATE edutrust.disputes SET status='UNDER_REVIEW', assigned_admin_user_id=%s, updated_at=now() WHERE id=%s",
+            [user_id, dispute_id],
+        )
+        write_event("ADMIN_ACTION", "dispute", dispute_id, actor_user_id=user_id, actor_role=actor_role,
+                    request_id=request_id, metadata={"action": "DISPUTE_UNDER_REVIEW", "dispute_id": dispute_id})
+        _notify_in_app(dispute["opened_by_user_id"], "DISPUTE_UNDER_REVIEW", "dispute", dispute_id)
+        response = {"dispute": _dispute_detail_payload(dispute_id)}
+        if idempotency_key:
+            _idempotency_complete("dispute_review", user_id, idempotency_key, 200, response, "dispute", dispute_id)
+        return response
+
+
+def cancel_dispute(user_id: str, roles: list[str], dispute_id: str, data: dict, idempotency_key: str | None, request_id: str | None = None) -> dict:
+    """R2 (plan P5 decided) — OPEN → CANCELLED (SM §11.3 row 5: 'Opener or
+    Admin, except safety rules'). Recorded decisions:
+      - authority: the opener (any role) OR an ADMIN — OPS is NOT an authority
+        on this transition (matrix row 5 says 'Opener or Admin');
+      - from OPEN only (once under review the process is underway — the
+        supported exits are resolve/reject);
+      - SAFETY disputes can never be cancelled by anyone ('Safety dispute
+        cancellation without review' is a forbidden transition, SM §11.6) —
+        they must be concluded via the reviewed resolve/reject path (409);
+      - reason ≥3 (row 5 'Cancellation reason') stored in `resolution` with
+        resolved_at + assigned_admin_user_id = actor (SM §11.7 audit fields;
+        the frozen schema has no separate cancel_reason column);
+      - payout unblocks via the status trigger (row 5 'Payout may unblock');
+      - event ADMIN_ACTION DISPUTE_CANCELLED (row 5);
+      - when an ADMIN cancels, the opener is notified 'Dispute cancelled';
+        an opener cancelling their own dispute needs no notification (row 5
+        notification 'Optional'). Idempotency-Key optional (SM 'Recommended')."""
+    import json
+    dispute_id = str(dispute_id)
+    actor_role = "ADMIN" if "ADMIN" in roles else ("PARENT" if "PARENT" in roles else "TEACHER")
+    reason = str(data.get("reason") or "").strip()
+    if len(reason) < 3:
+        raise ApiError("VALIDATION_ERROR", "reason must be at least 3 characters.", 400, {"field": "reason"})
+    request_hash = hashlib.sha256(json.dumps({"dispute_id": dispute_id, "reason": reason}, sort_keys=True).encode()).hexdigest()
+    with tx():
+        replay = None
+        if idempotency_key:
+            replay = _idempotency_begin("dispute_cancel", user_id, idempotency_key, request_hash, f"/api/v1/disputes/{dispute_id}/cancel")
+        if replay:
+            return replay["response_body"]
+        dispute = _dispute_resolve_row_for_update(dispute_id)
+        if dispute["opened_by_user_id"] != user_id and "ADMIN" not in roles:
+            raise ApiError("FORBIDDEN", "Only the dispute opener or an ADMIN can cancel a dispute.", 403)
+        if dispute["category"] == "SAFETY":
+            raise ApiError("SAFETY_DISPUTE_REQUIRES_REVIEW", "SAFETY disputes cannot be cancelled; they must be concluded by the reviewed resolve/reject path.", 409, {"dispute_status": dispute["status"]})
+        if dispute["status"] != "OPEN":
+            raise ApiError("DISPUTE_INVALID_STATE", f"Dispute must be OPEN to cancel (current: {dispute['status']}).", 409, {"dispute_status": dispute["status"]})
+        execute(
+            "UPDATE edutrust.disputes SET status='CANCELLED', resolution=%s, resolved_at=now(), assigned_admin_user_id=%s, updated_at=now() WHERE id=%s",
+            [reason, user_id, dispute_id],
+        )
+        write_event("ADMIN_ACTION", "dispute", dispute_id, actor_user_id=user_id, actor_role=actor_role,
+                    request_id=request_id, metadata={"action": "DISPUTE_CANCELLED", "dispute_id": dispute_id, "reason": reason})
+        if dispute["opened_by_user_id"] != user_id:
+            _notify_in_app(dispute["opened_by_user_id"], "DISPUTE_CANCELLED", "dispute", dispute_id)
+        response = {"dispute": _dispute_detail_payload(dispute_id)}
+        if idempotency_key:
+            _idempotency_complete("dispute_cancel", user_id, idempotency_key, 200, response, "dispute", dispute_id)
+        return response
 
 
 def list_admin_disputes(user_id: str, roles: list[str], params: dict, request_id: str | None = None) -> dict:

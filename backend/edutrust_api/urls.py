@@ -102,6 +102,8 @@ urlpatterns = [
     # Vertical Slice 9: dispute resolution (CORE)
     path("admin/disputes", views.admin_disputes),
     path("admin/disputes/<uuid:dispute_id>/resolve", views.admin_disputes_resolve),
+    path("admin/disputes/<uuid:dispute_id>/review", views.admin_disputes_review),
+    path("disputes/<uuid:dispute_id>/cancel", views.disputes_cancel),
 
     # R10: user suspension (ADMIN only)
     path("admin/users/<uuid:user_id>/suspend", views.admin_users_suspend),

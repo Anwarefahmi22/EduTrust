@@ -243,6 +243,20 @@ export default function ParentDashboardShell() {
     } catch (e: any) { addLog(`Dispute detail rejected: ${e.message}`) }
   }
 
+  // R2 dispute completion (plan P5): the opener cancels their own OPEN dispute
+  // (reason required; SAFETY disputes can never be cancelled — they are
+  // concluded via the reviewed resolve/reject path).
+  async function cancelDispute(id: string) {
+    const reason = window.prompt('Cancellation reason (min 3 chars) — e.g. "Issue resolved directly with the teacher."')
+    if (!reason || reason.trim().length < 3) { addLog('Cancel needs a reason (min 3 chars)'); return }
+    try {
+      await apiPost(`/api/v1/disputes/${id}/cancel`, { reason: reason.trim() }, token, `disp-cancel-${crypto.randomUUID()}`)
+      addLog(`Dispute ${id} cancelled`)
+      await loadMyDisputes()
+      await viewDispute(id)
+    } catch (e: any) { addLog(`Cancel rejected: ${e.message}`) }
+  }
+
   // ---- R8: account & dashboard ----
   const [profile, setProfile] = useState<any | null>(null)
   const [pLang, setPLang] = useState('ar')
@@ -506,6 +520,12 @@ export default function ParentDashboardShell() {
         <p className="muted">opened {String(disputeDetail.created_at).slice(0,16)}{disputeDetail.resolved_at ? ` · resolved ${String(disputeDetail.resolved_at).slice(0,16)}` : ''} · priority {disputeDetail.priority}</p>
         <p className="muted">{disputeDetail.description || 'no description'}</p>
         {disputeDetail.resolution && <p><b>Resolution:</b> {disputeDetail.resolution}{disputeDetail.resolution_action ? ` (${disputeDetail.resolution_action})` : ''}</p>}
+        {disputeDetail.status === 'OPEN' && disputeDetail.category !== 'SAFETY' && (
+          <button onClick={() => cancelDispute(disputeDetail.id)}>Cancel this dispute (reason required)</button>
+        )}
+        {disputeDetail.status === 'OPEN' && disputeDetail.category === 'SAFETY' && (
+          <p className="muted">SAFETY disputes cannot be cancelled — the platform must review and conclude them.</p>
+        )}
         {(disputeDetail.linked_refunds || []).length > 0 && (
           <ul>{(disputeDetail.linked_refunds as any[]).map(r => <li key={r.refund_id}>{refundLabel(r.status)}{r.approved_amount ? ` (${r.approved_amount} ${r.currency})` : ''}</li>)}</ul>
         )}

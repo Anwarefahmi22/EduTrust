@@ -262,8 +262,13 @@ def test_t03_resolve_terminal_dispute_rejected():
 
 
 def test_t06_excluded_actions_rejected():
+    # R2 contract update (plan P6 decided): ACCOUNT_SUSPENDED and
+    # ACCOUNT_SUSPENSION_RECOMMENDED were excluded in VS9 (account actions
+    # deferred to R2/R10) and are now first-class resolve actions — their
+    # behavior is covered in test_dispute_completion_r2.py. Names that are
+    # not SM §11.4 actions remain rejected.
     s = ops_admin_session()
-    for action in ("ACCOUNT_SUSPENDED", "ACCOUNT_SUSPENSION_RECOMMENDED", "REFUND", "NOT_AN_ACTION"):
+    for action in ("REFUND", "NOT_AN_ACTION", "SUSPEND"):
         d = open_dispute(s["parent_client"], s["ptok"], {"session_id": s["session_id"], "category": "OTHER", "description": "excluded action case"})
         dispute_id = d.json()["data"]["dispute"]["id"]
         res = resolve(s["parent_client"], s["admin_tok"], dispute_id, {"resolution": "excluded action attempt", "action": action})
