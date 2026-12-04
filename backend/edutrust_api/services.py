@@ -5414,6 +5414,16 @@ def process_mock_refund_result(user_id: str, roles: list[str], refund_id: str, o
             "WHERE provider='OTHER' AND provider_event_id=%s FOR UPDATE",
             [provider_event_id],
         )
+        # Deadlock hardening (R9 report §6): global lock order is PAYMENT ->
+        # REFUND (-> booking), the same order create/approve/reject/reconcile
+        # use. Previously this path locked the refund row first and the
+        # payment later, so a concurrent reconcile (payment -> refund) could
+        # deadlock (AB-BA) and 500. Plain-read the payment id, lock the
+        # payment row, then the refund row.
+        refund_payment_row = fetchone("SELECT payment_id::text FROM edutrust.refunds WHERE id=%s", [refund_id])
+        if not refund_payment_row:
+            raise ApiError("RESOURCE_NOT_FOUND", "Refund not found.", 404)
+        payment = _refund_payment_for_update(refund_payment_row["payment_id"])
         refund = _refund_row_for_update(refund_id)
         # Identity conflict first (SM 7.8): the provider event identity is
         # already linked to a different refund (or is a non-refund event).
@@ -5436,7 +5446,6 @@ def process_mock_refund_result(user_id: str, roles: list[str], refund_id: str, o
                 "refund_status": refund["status"],
                 "payment_status": payment_now["status"],
             }
-        payment = _refund_payment_for_update(refund["payment_id"])
         if refund["status"] != "PROVIDER_PENDING":
             raise ApiError("REFUND_INVALID_STATE", f"Refund must be PROVIDER_PENDING for a provider result (current: {refund['status']}).", 409, {"refund_status": refund["status"]})
         if existing_event:

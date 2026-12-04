@@ -136,3 +136,66 @@ def test_concurrent_creations_serialized_under_payment_lock():
     with connection.cursor() as cur:
         cur.execute("SELECT count(*) FROM edutrust.refunds WHERE payment_id=%s AND status='REQUESTED'", [payment_id])
         assert cur.fetchone()[0] == 2
+
+
+# ---------------------------------------------------------------------------
+# R9-hardening: lock-order regression (mock result vs reconcile AB-BA deadlock)
+# ---------------------------------------------------------------------------
+
+def _race_mock_and_reconcile(parent_client, atok, refund_id, outcome="succeed"):
+    """Barrier-race the mock provider result against reconcile on one refund.
+    Returns the sorted status pair. With the global payment -> refund lock
+    order this can only ever be [200, 409]; the historical AB-BA deadlock
+    (process_mock_refund_result locked refund -> payment while reconcile
+    locked payment -> refund) surfaced here as a 500."""
+    results: list = []
+    barrier = threading.Barrier(2)
+
+    def mock():
+        barrier.wait()
+        res = mock_result(parent_client, atok, refund_id, outcome)
+        results.append((res.status_code, res.json().get("error", {}).get("code")))
+
+    def rec():
+        barrier.wait()
+        res = reconcile_via_api(parent_client, atok, refund_id)
+        results.append((res.status_code, res.json().get("error", {}).get("code")))
+
+    t1 = threading.Thread(target=mock)
+    t2 = threading.Thread(target=rec)
+    t1.start(); t2.start(); t1.join(); t2.join()
+    return results
+
+
+def test_mock_result_vs_reconcile_consistent_lock_order_no_deadlock():
+    for round_no in range(3):
+        _, parent_client, _, _, payment_id, _ = _confirmed()
+        atok = admin_login(parent_client)
+        refund_id = create_via_api(parent_client, atok, payment_id).json()["data"]["refund"]["refund_id"]
+        assert approve_via_api(parent_client, atok, refund_id).status_code == 200
+        results = _race_mock_and_reconcile(parent_client, atok, refund_id, "succeed")
+        codes = sorted(r[0] for r in results)
+        assert codes == [200, 409], (round_no, results)
+        # the loser is a state conflict, never a database error / deadlock
+        loser = [r for r in results if r[0] == 409][0]
+        assert loser[1] == "REFUND_INVALID_STATE", (round_no, results)
+        with connection.cursor() as cur:
+            cur.execute("SELECT status::text FROM edutrust.refunds WHERE id=%s", [refund_id])
+            assert cur.fetchone()[0] == "SUCCEEDED"
+        tx = refund_ledger_tx(refund_id)
+        assert tx["status"] == "POSTED"
+        assert_balanced(tx)
+
+
+def test_mock_failure_vs_reconcile_consistent_lock_order_no_deadlock():
+    _, parent_client, _, _, payment_id, _ = _confirmed()
+    atok = admin_login(parent_client)
+    refund_id = create_via_api(parent_client, atok, payment_id).json()["data"]["refund"]["refund_id"]
+    assert approve_via_api(parent_client, atok, refund_id).status_code == 200
+    results = _race_mock_and_reconcile(parent_client, atok, refund_id, "fail")
+    codes = sorted(r[0] for r in results)
+    assert codes == [200, 409], results
+    loser = [r for r in results if r[0] == 409][0]
+    assert loser[1] == "REFUND_INVALID_STATE", results
+    tx = refund_ledger_tx(refund_id)
+    assert_balanced(tx)
