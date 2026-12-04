@@ -226,6 +226,15 @@ export default function TeacherDashboardShell() {
     setBookingsRows(res.data || [])
     addLog(`Teacher bookings ${(res.data || []).length}`)
   }
+  async function cancelBookingT(id: string) {
+    const reason = window.prompt('Cancellation reason (min 3 characters):', 'Teacher unavailable')
+    if (!reason || reason.trim().length < 3) return
+    try {
+      const res: any = await apiPost(`/api/v1/bookings/${id}/cancel`, { reason: reason.trim() }, token, `cancel-${crypto.randomUUID()}`)
+      addLog(`Booking ${id.slice(0, 8)}… cancelled${res.data.session_cancelled_id ? ' (session cancelled)' : ''}`)
+      await loadBookingsRows()
+    } catch (e: any) { addLog(`Cancel rejected: ${e.message}`) }
+  }
   async function loadSessionsRows() {
     const res: any = await apiGet('/api/v1/sessions', token)
     setSessionsRows(res.data || [])
@@ -320,12 +329,13 @@ export default function TeacherDashboardShell() {
       <div className="card"><h2>5. Session lifecycle</h2><button onClick={loadBookingsRows} disabled={!token}>Bookings</button> <button onClick={loadSessionsRows} disabled={!token}>Sessions</button><br/><br/><input placeholder="session_id" value={sessionId} onChange={e=>setSessionId(e.target.value)} style={{width:'100%',padding:8}}/><br/><br/><button onClick={startSession} disabled={!sessionId}>Start</button> <button onClick={completeSession} disabled={!sessionId}>Complete</button> <button onClick={studentNoShow} disabled={!sessionId}>Student no-show</button> <button onClick={submitReport} disabled={!sessionId}>Submit report</button>
         {bookingsRows.length > 0 && <table style={{width:'100%',marginTop:10,borderCollapse:'collapse'}}>
           <thead><tr style={{textAlign:'left',borderBottom:'1px solid #ccc'}}>
-            <th style={{padding:6}}>Booking</th><th style={{padding:6}}>Status</th><th style={{padding:6}}>Student</th><th style={{padding:6}}>When</th><th style={{padding:6}}>Price</th>
+            <th style={{padding:6}}>Booking</th><th style={{padding:6}}>Status</th><th style={{padding:6}}>Student</th><th style={{padding:6}}>When</th><th style={{padding:6}}>Price</th><th style={{padding:6}}></th>
           </tr></thead>
           <tbody>{bookingsRows.map(b=><tr key={b.id} style={{borderBottom:'1px solid #eee'}}>
             <td style={{padding:6}}>{b.id.slice(0,8)}…</td><td style={{padding:6}}>{b.status}</td>
             <td style={{padding:6}}>{b.student_display_name}</td><td style={{padding:6}}>{String(b.scheduled_start).slice(0,16)}</td>
             <td style={{padding:6}}>{b.price_amount} {b.currency}</td>
+            <td style={{padding:6}}>{['HELD','PAYMENT_PENDING','BOOKED'].includes(b.status) && <button onClick={()=>cancelBookingT(b.id)}>cancel</button>}</td>
           </tr>)}</tbody>
         </table>}
         {sessionsRows.length > 0 && <table style={{width:'100%',marginTop:10,borderCollapse:'collapse'}}>

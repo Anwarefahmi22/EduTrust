@@ -32,6 +32,9 @@ export default function ParentDashboardShell() {
   const [bookingId, setBookingId] = useState('')
   const [bookings, setBookings] = useState<any[]>([])
   const [bookingDetail, setBookingDetail] = useState<any | null>(null)
+  const [cancelReason, setCancelReason] = useState('')
+  const [cancelRefund, setCancelRefund] = useState(false)
+  const [cancelResult, setCancelResult] = useState('')
 
   // ---- Pay flow ----
   const [paymentId, setPaymentId] = useState('')
@@ -126,6 +129,16 @@ export default function ParentDashboardShell() {
       setBookingDetail(res.data)
       addLog(`Booking ${id.slice(0, 8)}… ${res.data.status}`)
     } catch (e: any) { addLog(`Booking detail rejected: ${e.message}`) }
+  }
+  async function cancelBooking(id: string) {
+    try {
+      const res: any = await apiPost(`/api/v1/bookings/${id}/cancel`,
+        { reason: cancelReason || 'Parent cancellation', requested_refund: cancelRefund }, token, `cancel-${crypto.randomUUID()}`)
+      setCancelResult(`Cancelled${res.data.session_cancelled_id ? ' (session cancelled)' : ''}${res.data.refund_id ? ` · refund requested ${res.data.refund_id.slice(0, 8)}…` : ''}`)
+      addLog(`Booking ${id.slice(0, 8)}… cancelled`)
+      setCancelReason(''); setCancelRefund(false)
+      await loadBookings(); await viewBooking(id)
+    } catch (e: any) { setCancelResult(`Cancel rejected: ${e.message}`); addLog(`Cancel rejected: ${e.message}`) }
   }
 
   // ---- Payment (audit §4 parent.3) ----
@@ -305,6 +318,14 @@ export default function ParentDashboardShell() {
         <h3>Booking {bookingDetail.id.slice(0,8)}… — {bookingDetail.status}</h3>
         <p className="muted">{String(bookingDetail.scheduled_start).slice(0,16)} → {String(bookingDetail.scheduled_end).slice(11,16)} · {bookingDetail.price_amount} {bookingDetail.currency}</p>
         {bookingDetail.refund_summary?.has_refund_activity && <p className="muted">Refunds: {bookingDetail.refund_summary.active_refund_status ? refundLabel(bookingDetail.refund_summary.active_refund_status) + ' (active) · ' : ''}approved total {bookingDetail.refund_summary.total_approved_refund_amount} {bookingDetail.refund_summary.currency}</p>}
+        {['HELD', 'PAYMENT_PENDING', 'BOOKED'].includes(bookingDetail.status) && <div style={{marginTop:8}}>
+          <input placeholder="cancellation reason (min 3 chars)" value={cancelReason} onChange={e=>setCancelReason(e.target.value)} style={{width:'60%',padding:8}}/>
+          <label style={{marginLeft:8}}><input type="checkbox" checked={cancelRefund} onChange={e=>setCancelRefund(e.target.checked)}/> request refund review</label>
+          <br/><br/>
+          <button onClick={()=>cancelBooking(bookingDetail.id)} disabled={cancelReason.trim().length < 3}>Cancel booking</button>
+          <p className="muted">Free cancellation until the session start; after that only OPS/ADMIN. A requested refund on a paid booking enters the OPS review flow (R4).</p>
+        </div>}
+        {cancelResult && <p className="muted">{cancelResult}</p>}
       </div>}
     </section>
 

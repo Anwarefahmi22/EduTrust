@@ -240,6 +240,16 @@ export default function AdminDashboardShell() {
       addLog(`Booking monitoring loaded (${res.data?.length || 0}) — access audited`)
     } catch (e: any) { setBmMeta(`load failed: ${e.message}`); addLog(`Booking monitoring failed: ${e.message}`) }
   }
+  // R4 — OPS/ADMIN operational cancel (override with reason).
+  async function cancelBookingA(id: string) {
+    const reason = window.prompt('Cancellation reason (min 3 characters):', 'Operational cancellation')
+    if (!reason || reason.trim().length < 3) return
+    try {
+      await apiPost(`/api/v1/bookings/${id}/cancel`, { reason: reason.trim() }, token, `cancel-${crypto.randomUUID()}`)
+      addLog(`Booking ${id.slice(0, 8)}… cancelled (OPS override)`)
+      await loadBookingMonitoring()
+    } catch (e: any) { addLog(`Cancel rejected: ${e.message}`) }
+  }
   // A-50 Payment Monitoring: payments table + provider/status filters +
   // refund/reconciliation indicators. Raw provider payload hidden by default.
   async function loadPaymentMonitoring() {
@@ -511,6 +521,7 @@ export default function AdminDashboardShell() {
           <td>{badgeFor(b.session_status)}</td>
           <td>{b.dispute_id ? badgeFor(b.dispute_status) : <span className="muted">—</span>}</td>
           <td>{b.payment_id && <a href="#" onClick={(e) => { e.preventDefault(); openPaymentDetail(b.payment_id, b.booking_number || b.id) }}>detail</a>}</td>
+          <td>{['HELD', 'PAYMENT_PENDING', 'BOOKED'].includes(b.status) && <a href="#" onClick={(e) => { e.preventDefault(); cancelBookingA(b.id) }}>cancel</a>}</td>
         </tr>)}</tbody>
       </table></div>}
       <p className="muted">List read is audited (ADMIN_ACTION + ADMIN_ACCESS). The payment detail drilldown is the sensitive, audited read — raw provider payload is never exposed.</p>

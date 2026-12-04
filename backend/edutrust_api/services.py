@@ -538,6 +538,151 @@ def get_booking_for_user(user_id: str, roles: list[str], booking_id: str) -> dic
     return row
 
 
+# ---------------------------------------------------------------------------
+# R4 — Booking cancellation (API §11.6 + State Machines §6.3 side flows).
+#
+# Recorded decisions (2026-08 session instruction — most sensible defaults,
+# note the decision):
+# - Actors: PARENT (own booking), TEACHER (own booking), OPS/ADMIN (any
+#   booking). `reason` is required for every actor (contract stores reason +
+#   actor; OPS/ADMIN override needs one too).
+# - Cancellable states: HELD, PAYMENT_PENDING, BOOKED (SM §6.3 source
+#   states). Everything else (COMPLETED/EXPIRED/CANCELLED/DISPUTED) -> 409
+#   INVALID_STATE_TRANSITION ("Cannot cancel COMPLETED booking").
+# - Deadline: no cancellation deadline is defined in any policy artifact
+#   (Product Ops Policy Decisions has none) -> default: PARENT/TEACHER may
+#   cancel until `scheduled_start`; after that only OPS/ADMIN override.
+# - Session side (SM: SCHEDULED/STARTED -> CANCELLED via booking cancellation
+#   flow, "Lock booking + session"): a linked SCHEDULED/STARTED session is
+#   cancelled in the same transaction. A COMPLETED or NO_SHOW_* session means
+#   the outcome is already resolved -> 409 for everyone ("No completed
+#   session" condition); dispute/refund flows are the remedy there.
+# - Slot: released back to AVAILABLE (held_* cleared) exactly like the
+#   hold-expiry job — the partial unique index ux_one_active_booking_per_slot
+#   is the slot authority, so release = free for rebooking.
+# - Refunds ("may create refund eligibility"): when the booking has a
+#   CONFIRMED payment and `requested_refund: true`, a FULL refund row is
+#   created in status REQUESTED (reason_code BOOKING_CANCELLED,
+#   requested_by = actor) — eligibility only; amounts/approval stay in the
+#   VS8 OPS refund workflow. If an active refund already exists for that
+#   payment, no second row is created (existing id returned).
+# - Payments: a still-PENDING/FAILED payment on the cancelled booking is left
+#   untouched (payment-timeout job owns that lifecycle).
+# - Events: BOOKING_CANCELLED (actor + reason + session/refund metadata; the
+#   event_type enum has no SESSION_CANCELLED, so the session cancel is
+#   recorded in the booking event metadata) + REFUND_REQUESTED when a refund
+#   row is created. Notifications: parent + teacher "Booking cancelled"
+#   (Architecture 20.2 event, sensible-default extension convention).
+# - Teacher cancellation metrics ("affects cancellation metrics", §11.6):
+#   no cancellation metric is defined in the R16 trust-metric formulas ->
+#   out of scope here; the facts are queryable from event_ledger + bookings.
+# ---------------------------------------------------------------------------
+def cancel_booking(user_id: str, roles: list[str], booking_id: str, data: dict,
+                   idempotency_key: str | None = None, request_id: str | None = None) -> dict:
+    import json
+    reason = (data.get("reason") or "").strip()
+    if len(reason) < 3:
+        raise ApiError("VALIDATION_ERROR", "reason is required (at least 3 characters).", 400)
+    requested_refund = bool(data.get("requested_refund"))
+    is_ops = "OPS" in roles or "ADMIN" in roles
+    actor_role = "ADMIN" if "ADMIN" in roles else ("OPS" if "OPS" in roles else ("TEACHER" if "TEACHER" in roles else "PARENT"))
+    request_hash = hashlib.sha256(json.dumps({"booking_id": booking_id, "data": data or {}}, sort_keys=True, default=str).encode()).hexdigest()
+    with tx():
+        replay = _idempotency_begin("booking_cancel", user_id, idempotency_key, request_hash, f"/api/v1/bookings/{booking_id}/cancel")
+        if replay:
+            return replay["response_body"]
+        booking = fetchone(
+            """
+            SELECT b.id::text, b.status::text, b.scheduled_start, b.availability_slot_id::text,
+                   b.parent_id::text, b.teacher_id::text, b.price_amount::text, b.currency,
+                   pp.user_id::text AS parent_user_id, tp.user_id::text AS teacher_user_id
+            FROM edutrust.bookings b
+            JOIN edutrust.parent_profiles pp ON pp.id=b.parent_id
+            JOIN edutrust.teacher_profiles tp ON tp.id=b.teacher_id
+            WHERE b.id=%s
+            FOR UPDATE OF b
+            """,
+            [booking_id],
+        )
+        if not booking:
+            raise ApiError("RESOURCE_NOT_FOUND", "Booking not found.", 404)
+        if not is_ops and booking["parent_user_id"] != user_id and booking["teacher_user_id"] != user_id:
+            raise ApiError("FORBIDDEN", "You do not have access to this booking.", 403)
+        if booking["status"] not in ("HELD", "PAYMENT_PENDING", "BOOKED"):
+            raise ApiError("INVALID_STATE_TRANSITION", "Booking cannot be cancelled from its current state.", 422,
+                           {"booking_status": booking["status"]})
+        if not is_ops and booking["scheduled_start"] <= timezone.now():
+            raise ApiError("CANCELLATION_DEADLINE_PASSED", "This booking can only be cancelled by OPS/ADMIN after its start time.", 409)
+        session = fetchone(
+            "SELECT id::text, status::text FROM edutrust.sessions WHERE booking_id=%s ORDER BY created_at FOR UPDATE",
+            [booking_id],
+        )
+        session_cancelled_id = None
+        if session and session["status"] in ("COMPLETED", "NO_SHOW_STUDENT", "NO_SHOW_TEACHER"):
+            raise ApiError("SESSION_NOT_CANCELLABLE", "The session outcome is already resolved; use the dispute/refund flows.", 409,
+                           {"session_status": session["status"]})
+        if session and session["status"] in ("SCHEDULED", "STARTED"):
+            execute("UPDATE edutrust.sessions SET status='CANCELLED', updated_at=now() WHERE id=%s", [session["id"]])
+            session_cancelled_id = session["id"]
+        execute(
+            """
+            UPDATE edutrust.bookings
+            SET status='CANCELLED', cancellation_reason=%s, cancelled_by_user_id=%s, cancelled_at=now(), updated_at=now()
+            WHERE id=%s
+            """,
+            [reason, user_id, booking_id],
+        )
+        execute(
+            "UPDATE edutrust.availability_slots SET status='AVAILABLE', held_until=NULL, held_by_parent_id=NULL, updated_at=now() WHERE id=%s",
+            [booking["availability_slot_id"]],
+        )
+        refund_id = None
+        if requested_refund and booking["status"] == "BOOKED":
+            payment = fetchone(
+                "SELECT id::text, amount::text, currency, provider FROM edutrust.payments WHERE booking_id=%s AND status='CONFIRMED' ORDER BY confirmed_at DESC",
+                [booking_id],
+            )
+            if payment:
+                existing = fetchone(
+                    "SELECT id::text FROM edutrust.refunds WHERE payment_id=%s AND status IN ('REQUESTED','APPROVED','PROVIDER_PENDING','SUCCEEDED') ORDER BY created_at",
+                    [payment["id"]],
+                )
+                if existing:
+                    refund_id = existing["id"]
+                else:
+                    row = fetchone(
+                        """
+                        INSERT INTO edutrust.refunds (payment_id, booking_id, provider, refund_type, status, requested_amount, currency, reason, reason_code, idempotency_key, requested_by_user_id)
+                        VALUES (%s,%s,%s,'FULL','REQUESTED',%s,%s,%s,'BOOKING_CANCELLED',%s,%s)
+                        RETURNING id::text
+                        """,
+                        [payment["id"], booking_id, payment["provider"], payment["amount"], payment["currency"],
+                         f"Cancellation: {reason}", f"cancel-refund-{payment['id']}", user_id],
+                    )
+                    refund_id = row["id"]
+                    write_event("REFUND_REQUESTED", "refund", refund_id, actor_user_id=user_id, actor_role=actor_role,
+                                request_id=request_id, metadata={"booking_id": booking_id, "reason_code": "BOOKING_CANCELLED"})
+        write_event("BOOKING_CANCELLED", "booking", booking_id, actor_user_id=user_id, actor_role=actor_role,
+                    request_id=request_id,
+                    metadata={"reason": reason, "previous_status": booking["status"],
+                              "session_cancelled_id": session_cancelled_id, "refund_id": refund_id})
+        # R12/R4 notifications: parent + teacher "Booking cancelled".
+        _notify_in_app(booking["parent_user_id"], "BOOKING_CANCELLED", "booking", booking_id)
+        _notify_in_app(booking["teacher_user_id"], "BOOKING_CANCELLED", "booking", booking_id)
+        updated = fetchone(
+            "SELECT id::text, status::text, cancellation_reason, cancelled_by_user_id::text, cancelled_at, scheduled_start, scheduled_end, price_amount::text, currency FROM edutrust.bookings WHERE id=%s",
+            [booking_id],
+        )
+        response = {
+            "booking": updated,
+            "session_cancelled_id": session_cancelled_id,
+            "refund_id": refund_id,
+            "slot_released": True,
+        }
+        _idempotency_complete("booking_cancel", user_id, idempotency_key, 200, response, "booking", booking_id)
+        return response
+
+
 def expire_held_bookings() -> dict:
     """Hold-expiry core (Planning §11 job 1: 'Expire stale booking holds —
     Idempotent; lock booking/slot'). HELD bookings past hold_expires_at ->
@@ -2075,12 +2220,13 @@ def get_admin_payment_detail(user_id: str, roles: list[str], payment_id: str, re
 #   DISPUTE_OPENED -> every OPS/ADMIN user "New dispute opened" (triage; the
 #       dispute may be unassigned at open)
 #   DISPUTE_RESOLVED -> the dispute opener "Dispute resolved"
-# NOT covered (no implemented trigger — documented, not decided): booking
-# cancelled (no cancellation endpoint until R4), session approaching (needs a
-# scheduled job — R15/R16), review requested (no review-request action exists
-# in the approved flow). The LATE-payment confirm branch (booking EXPIRED,
-# auto-refund) creates no notification: its edge-case copy is a separate
-# decision; the refund lifecycle is visible in payment reads.
+#   BOOKING_CANCELLED (R4) -> parent + teacher "Booking cancelled"
+# NOT covered (no implemented trigger — documented, not decided): session
+# approaching (needs a scheduled job — R15/R16), review requested (no
+# review-request action exists in the approved flow). The LATE-payment
+# confirm branch (booking EXPIRED, auto-refund) creates no notification: its
+# edge-case copy is a separate decision; the refund lifecycle is visible in
+# payment reads.
 _IN_APP_COPY = {
     "REFUND_REJECTED": "Refund request rejected",
     "REFUND_CANCELLED": "Refund process cancelled",
@@ -2093,6 +2239,7 @@ _IN_APP_COPY = {
     "REPORT_CREATED": "Session report available",
     "DISPUTE_OPENED": "New dispute opened",
     "DISPUTE_RESOLVED": "Dispute resolved",
+    "BOOKING_CANCELLED": "Booking cancelled",
 }
 
 _EVENT_TYPE_ENUM_VALUES = frozenset({
