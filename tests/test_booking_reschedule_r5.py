@@ -53,7 +53,7 @@ def test_parent_reschedule_held_booking_links_and_releases():
     new_slot = add_slot(teacher)
     ptok = parent_auth["access_token"]
     res = reschedule(parent_client, ptok, booking_id,
-                     {"new_availability_slot_id": new_slot, "reason": "Conflict that evening"})
+                     {"confirm_active_bookings": True, "new_availability_slot_id": new_slot, "reason": "Conflict that evening"})
     assert res.status_code == 200, res.content
     data = res.json()["data"]
     new_id = data["booking"]["id"]
@@ -87,7 +87,7 @@ def test_reschedule_booked_refund_default_and_new_payment_flow():
     new_slot = add_slot(teacher)
     ptok = parent_auth["access_token"]
     res = reschedule(parent_client, ptok, booking_id,
-                     {"new_availability_slot_id": new_slot, "reason": "Family matter came up"})
+                     {"confirm_active_bookings": True, "new_availability_slot_id": new_slot, "reason": "Family matter came up"})
     assert res.status_code == 200, res.content
     data = res.json()["data"]
     new_id = data["booking"]["id"]
@@ -112,7 +112,7 @@ def test_reschedule_booked_refund_opt_out():
     teacher, parent_client, parent_auth, booking_id, payment_id, session_id = make_scheduled_session()
     new_slot = add_slot(teacher)
     res = reschedule(parent_client, parent_auth["access_token"], booking_id,
-                     {"new_availability_slot_id": new_slot, "reason": "Keep the payment for now",
+                     {"confirm_active_bookings": True, "new_availability_slot_id": new_slot, "reason": "Keep the payment for now",
                       "requested_refund": False})
     assert res.status_code == 200, res.content
     assert res.json()["data"]["refund_id"] is None
@@ -124,7 +124,7 @@ def test_reschedule_rejects_foreign_teacher_slot():
     teacher, parent_client, parent_auth, booking_id = make_held_booking()
     other_teacher = setup_teacher_with_slot()
     res = reschedule(parent_client, parent_auth["access_token"], booking_id,
-                     {"new_availability_slot_id": other_teacher["slot_id"], "reason": "Wrong teacher slot"})
+                     {"confirm_active_bookings": True, "new_availability_slot_id": other_teacher["slot_id"], "reason": "Wrong teacher slot"})
     assert res.status_code == 400, res.content
     assert res.json()["error"]["code"] == "SLOT_TEACHER_MISMATCH"
 
@@ -134,7 +134,7 @@ def test_reschedule_rejects_same_past_and_unavailable_slots():
     teacher, parent_client, parent_auth, booking_id = make_held_booking()
     ptok = parent_auth["access_token"]
     same = reschedule(parent_client, ptok, booking_id,
-                      {"new_availability_slot_id": teacher["slot_id"], "reason": "Same slot attempt"})
+                      {"confirm_active_bookings": True, "new_availability_slot_id": teacher["slot_id"], "reason": "Same slot attempt"})
     assert same.status_code == 400 and same.json()["error"]["code"] == "RESCHEDULE_SAME_SLOT"
     past_slot = sql(
         """INSERT INTO edutrust.availability_slots (id, teacher_id, starts_at, ends_at, mode, status, created_at, updated_at)
@@ -142,16 +142,16 @@ def test_reschedule_rejects_same_past_and_unavailable_slots():
            FROM edutrust.availability_slots WHERE id=%s RETURNING id::text""",
         [teacher["slot_id"]])[0][0]
     past = reschedule(parent_client, ptok, booking_id,
-                      {"new_availability_slot_id": past_slot, "reason": "Back to the past"})
+                      {"confirm_active_bookings": True, "new_availability_slot_id": past_slot, "reason": "Back to the past"})
     assert past.status_code == 400 and past.json()["error"]["code"] == "SLOT_IN_PAST"
     blocked_slot = add_slot(teacher, days=25)
     sql_exec("UPDATE edutrust.availability_slots SET status='BOOKED' WHERE id=%s", [blocked_slot])
     taken = reschedule(parent_client, ptok, booking_id,
-                       {"new_availability_slot_id": blocked_slot, "reason": "Grab a taken slot"})
+                       {"confirm_active_bookings": True, "new_availability_slot_id": blocked_slot, "reason": "Grab a taken slot"})
     assert taken.status_code == 409 and taken.json()["error"]["code"] == "BOOKING_SLOT_UNAVAILABLE"
     # missing slot
     missing = reschedule(parent_client, ptok, booking_id,
-                         {"new_availability_slot_id": str(uuid.uuid4()), "reason": "Ghost slot"})
+                         {"confirm_active_bookings": True, "new_availability_slot_id": str(uuid.uuid4()), "reason": "Ghost slot"})
     assert missing.status_code == 409 and missing.json()["error"]["code"] == "BOOKING_SLOT_UNAVAILABLE"
     assert sql("SELECT status::text FROM edutrust.bookings WHERE id=%s", [booking_id])[0][0] == "HELD"
 
@@ -161,7 +161,7 @@ def test_reschedule_foreign_parent_403():
     teacher, parent_client, parent_auth, booking_id = make_held_booking()
     other_client, other_auth, _ = create_parent_student()
     res = reschedule(other_client, other_auth["access_token"], booking_id,
-                     {"new_availability_slot_id": teacher["slot_id"], "reason": "Not my booking"})
+                     {"confirm_active_bookings": True, "new_availability_slot_id": teacher["slot_id"], "reason": "Not my booking"})
     assert res.status_code == 403, res.content
 
 
@@ -170,7 +170,7 @@ def test_teacher_and_ops_reschedule():
     teacher, parent_client, parent_auth, booking_id = make_held_booking()
     new_slot = add_slot(teacher)
     res = reschedule(teacher["teacher_client"], teacher["teacher_auth"]["access_token"], booking_id,
-                     {"new_availability_slot_id": new_slot, "reason": "Teacher conflict that day"})
+                     {"confirm_active_bookings": True, "new_availability_slot_id": new_slot, "reason": "Teacher conflict that day"})
     assert res.status_code == 200, res.content
     old = sql("SELECT status::text, cancelled_by_user_id::text FROM edutrust.bookings WHERE id=%s", [booking_id])[0]
     assert old[0] == "CANCELLED" and old[1] == teacher["teacher_auth"]["user_id"]
@@ -179,7 +179,7 @@ def test_teacher_and_ops_reschedule():
     slot2 = add_slot(teacher2, days=22)
     ops_token = seed_ops(Client())
     res = reschedule(Client(), ops_token, booking_id2,
-                     {"new_availability_slot_id": slot2, "reason": "Operational reschedule"})
+                     {"confirm_active_bookings": True, "new_availability_slot_id": slot2, "reason": "Operational reschedule"})
     assert res.status_code == 200, res.content
     assert res.json()["data"]["booking"]["status"] == "HELD"
 
@@ -191,14 +191,14 @@ def test_reschedule_completed_422_and_resolved_session_409():
     ttok = teacher["teacher_auth"]["access_token"]
     assert post_json(teacher["teacher_client"], f"/api/v1/sessions/{session_id}/start", {}, ttok).status_code == 200
     assert post_json(teacher["teacher_client"], f"/api/v1/sessions/{session_id}/complete", {}, ttok).status_code == 200
-    res = reschedule(parent_client, ptok, booking_id, {"new_availability_slot_id": new_slot, "reason": "Too late for this"})
+    res = reschedule(parent_client, ptok, booking_id, {"confirm_active_bookings": True, "new_availability_slot_id": new_slot, "reason": "Too late for this"})
     assert res.status_code == 422, res.content
     assert res.json()["error"]["code"] == "INVALID_STATE_TRANSITION"
     # resolved no-show outcome with booking still BOOKED
     t2, pc2, pa2, bid2, pay2, sid2 = make_scheduled_session()
     slot_b = add_slot(t2)
     sql_exec("UPDATE edutrust.sessions SET status='NO_SHOW_TEACHER' WHERE id=%s", [sid2])
-    res = reschedule(pc2, pa2["access_token"], bid2, {"new_availability_slot_id": slot_b, "reason": "After a no-show"})
+    res = reschedule(pc2, pa2["access_token"], bid2, {"confirm_active_bookings": True, "new_availability_slot_id": slot_b, "reason": "After a no-show"})
     assert res.status_code == 409, res.content
     assert res.json()["error"]["code"] == "SESSION_NOT_CANCELLABLE"
 
@@ -219,12 +219,12 @@ def test_reschedule_deadline_parent_vs_ops():
     assert hold.status_code == 201, hold.content
     booking_id = hold.json()["data"]["booking"]["id"]
     res = reschedule(parent_client, parent_auth["access_token"], booking_id,
-                     {"new_availability_slot_id": teacher["slot_id"], "reason": "Move my past booking"})
+                     {"confirm_active_bookings": True, "new_availability_slot_id": teacher["slot_id"], "reason": "Move my past booking"})
     assert res.status_code == 409, res.content
     assert res.json()["error"]["code"] == "CANCELLATION_DEADLINE_PASSED"
     ops_token = seed_ops(Client())
     res = reschedule(Client(), ops_token, booking_id,
-                     {"new_availability_slot_id": teacher["slot_id"], "reason": "OPS cleanup reschedule"})
+                     {"confirm_active_bookings": True, "new_availability_slot_id": teacher["slot_id"], "reason": "OPS cleanup reschedule"})
     assert res.status_code == 200, res.content
 
 
@@ -234,20 +234,20 @@ def test_reschedule_idempotent_replay_and_validation():
     new_slot = add_slot(teacher)
     idem = f"resch-{uuid.uuid4()}"
     first = reschedule(parent_client, ptok, booking_id,
-                       {"new_availability_slot_id": new_slot, "reason": "Duplicate click"}, idem=idem)
+                       {"confirm_active_bookings": True, "new_availability_slot_id": new_slot, "reason": "Duplicate click"}, idem=idem)
     assert first.status_code == 200, first.content
     second = reschedule(parent_client, ptok, booking_id,
-                        {"new_availability_slot_id": new_slot, "reason": "Duplicate click"}, idem=idem)
+                        {"confirm_active_bookings": True, "new_availability_slot_id": new_slot, "reason": "Duplicate click"}, idem=idem)
     assert second.status_code == 200, second.content
     assert second.json()["data"]["booking"]["id"] == first.json()["data"]["booking"]["id"]
     assert event_count("BOOKING_CANCELLED", booking_id) == 1
     # validation
     teacher2, pc2, pa2, bid2 = make_held_booking()
-    bad = reschedule(pc2, pa2["access_token"], bid2, {"new_availability_slot_id": teacher2["slot_id"], "reason": "x"})
+    bad = reschedule(pc2, pa2["access_token"], bid2, {"confirm_active_bookings": True, "new_availability_slot_id": teacher2["slot_id"], "reason": "x"})
     assert bad.status_code == 400
     missing = reschedule(pc2, pa2["access_token"], bid2, {"reason": "Forgot the slot entirely"})
     assert missing.status_code == 400
     no_key = post_json(pc2, f"/api/v1/bookings/{bid2}/reschedule",
-                       {"new_availability_slot_id": teacher2["slot_id"], "reason": "No idempotency key"},
+                       {"confirm_active_bookings": True, "new_availability_slot_id": teacher2["slot_id"], "reason": "No idempotency key"},
                        pa2["access_token"], idem=None)
     assert no_key.status_code == 400 and no_key.json()["error"]["code"] == "IDEMPOTENCY_KEY_REQUIRED"

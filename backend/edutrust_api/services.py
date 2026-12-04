@@ -1036,6 +1036,16 @@ def reschedule_booking(user_id: str, roles: list[str], booking_id: str, data: di
     if not new_slot_id:
         raise ApiError("VALIDATION_ERROR", "new_availability_slot_id is required.", 400)
     requested_refund = bool(data.get("requested_refund", True))
+    # R5 completion (queue item "has_active_bookings confirmation", NOTE'd
+    # default D11): rescheduling a BOOKED booking is money-moved + live-session
+    # destructive (session cancelled, refund requested). The caller must
+    # acknowledge it explicitly with confirm_active_bookings=true; otherwise
+    # 409 ACTIVE_BOOKINGS_CONFIRMATION_REQUIRED carries the pre-flight facts
+    # (has_active_bookings + states) so a UI can render the confirmation.
+    # HELD/PAYMENT_PENDING reschedules need no acknowledgement (nothing
+    # irreversible yet) and behave exactly as before. The flag is recorded in
+    # the BOOKING_CANCELLED audit metadata when given.
+    confirm_active_bookings = bool(data.get("confirm_active_bookings", False))
     is_ops = "OPS" in roles or "ADMIN" in roles
     actor_role = "ADMIN" if "ADMIN" in roles else ("OPS" if "OPS" in roles else ("TEACHER" if "TEACHER" in roles else "PARENT"))
     request_hash = hashlib.sha256(json.dumps({"booking_id": booking_id, "data": data or {}}, sort_keys=True, default=str).encode()).hexdigest()
@@ -1064,6 +1074,19 @@ def reschedule_booking(user_id: str, roles: list[str], booking_id: str, data: di
         if booking["status"] not in ("HELD", "PAYMENT_PENDING", "BOOKED"):
             raise ApiError("INVALID_STATE_TRANSITION", "Booking cannot be rescheduled from its current state.", 422,
                            {"booking_status": booking["status"]})
+        if booking["status"] == "BOOKED" and not confirm_active_bookings:
+            pre = fetchone(
+                """
+                SELECT
+                  (SELECT status::text FROM edutrust.payments WHERE booking_id=%s ORDER BY created_at DESC LIMIT 1) AS payment_status,
+                  (SELECT status::text FROM edutrust.sessions WHERE booking_id=%s ORDER BY created_at LIMIT 1) AS session_status
+                """,
+                [booking_id, booking_id],
+            )
+            raise ApiError("ACTIVE_BOOKINGS_CONFIRMATION_REQUIRED",
+                           "This booking has active obligations (paid + scheduled); resend with confirm_active_bookings=true to acknowledge the consequences (session cancelled, refund requested).",
+                           409, {"has_active_bookings": True, "booking_status": booking["status"],
+                                 "payment_status": pre["payment_status"], "session_status": pre["session_status"]})
         if not is_ops and booking["scheduled_start"] <= timezone.now():
             raise ApiError("CANCELLATION_DEADLINE_PASSED", "This booking can only be rescheduled by OPS/ADMIN after its start time.", 409)
         if new_slot_id == booking["availability_slot_id"]:
@@ -1122,6 +1145,8 @@ def reschedule_booking(user_id: str, roles: list[str], booking_id: str, data: di
                     request_id=request_id,
                     metadata={"reason": reason, "previous_status": booking["status"], "reschedule": True,
                               "rescheduled_to_booking_id": new_booking["id"],
+                              "has_active_bookings": booking["status"] == "BOOKED",
+                              "confirmed_active_bookings": confirm_active_bookings,
                               "session_cancelled_id": session_cancelled_id, "refund_id": refund_id})
         write_event("BOOKING_CREATED", "booking", new_booking["id"], actor_user_id=user_id, actor_role=actor_role,
                     request_id=request_id, metadata={"rescheduled_from_booking_id": booking_id, "reschedule": True})
@@ -1134,6 +1159,8 @@ def reschedule_booking(user_id: str, roles: list[str], booking_id: str, data: di
             "rescheduled_from_booking_id": booking_id,
             "session_cancelled_id": session_cancelled_id,
             "refund_id": refund_id,
+            "has_active_bookings": booking["status"] == "BOOKED",
+            "confirmed_active_bookings": confirm_active_bookings,
         }
         _idempotency_complete("booking_reschedule", user_id, idempotency_key, 200, response, "booking", new_booking["id"])
         return response

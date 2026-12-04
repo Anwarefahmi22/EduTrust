@@ -115,10 +115,10 @@ Screens: `/parent` (parent journey dashboard), `/teacher` (teacher dashboard),
    dispute per interaction; SAFETY auto-priority 1)
 8. `GET /api/v1/payments/:id` — refund status labels when refund activity exists
 
-## 6. Verification matrix (all green at `arena/01a03280-edutrust` R-AD round)
+## 6. Verification matrix (all green at `arena/01a03280-edutrust` R5CS round)
 
 ```bash
-./scripts/run_backend_tests.sh                 # 447 passed (0 failed, 0 skipped)  [A-49/A-50: +3, R15 worker: +5, R10: +4, R15 hold-expiry: +3, R14: +3, R15 payment-timeout: +5, R16 trust-metrics: +4, R15 payout-eligibility: +5, R15 provider-reconciliation: +4, R15 cleanup: +4, R9 rules: +4, R15 slot-generation: +3, Frontend flow audit taxonomy: +2, R4 cancellation: +14, R5 reschedule: +10, R8 parent completion: +8, R9 teacher-subjects: +8, R2 dispute completion: +15, R10M user management: +12, R-AD account deletion: +14]  # run with the live DEV API stopped — shared-DB traffic can flake single tests (R9 round finding)
+./scripts/run_backend_tests.sh                 # 454 passed (0 failed, 0 skipped)  [A-49/A-50: +3, R15 worker: +5, R10: +4, R15 hold-expiry: +3, R14: +3, R15 payment-timeout: +5, R16 trust-metrics: +4, R15 payout-eligibility: +5, R15 provider-reconciliation: +4, R15 cleanup: +4, R9 rules: +4, R15 slot-generation: +3, Frontend flow audit taxonomy: +2, R4 cancellation: +14, R5 reschedule: +10, R8 parent completion: +8, R9 teacher-subjects: +8, R2 dispute completion: +15, R10M user management: +12, R-AD account deletion: +14, R5CS active-bookings confirmation: +7]  # run with the live DEV API stopped — shared-DB traffic can flake single tests (R9 round finding)
 python tests/e2e_product_flow.py               # 71/71  — full parent journey
 python tests/e2e_refund_lifecycle.py           # VS8 refund lifecycle
 python tests/e2e_dispute_resolution.py         # VS9 dispute resolution

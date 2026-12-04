@@ -151,10 +151,18 @@ export default function ParentDashboardShell() {
       addLog(`Teacher slots for reschedule: ${(res.data.available_slots || []).length}`)
     } catch (e: any) { addLog(`Slots load rejected: ${e.message}`) }
   }
-  async function rescheduleBooking(id: string) {
+  async function rescheduleBooking(id: string, status?: string) {
+    // R5 completion: rescheduling a BOOKED (paid) booking cancels its session
+    // and requests a refund — the API requires explicit acknowledgement.
+    let confirmActive = false
+    if (status === 'BOOKED') {
+      const ok = window.confirm('This booking is PAID with a scheduled lesson. Rescheduling cancels the lesson and requests a refund for the old payment (reviewed by OPS), and creates a new hold at the new time. Continue?')
+      if (!ok) { setRescheduleResult('Reschedule cancelled — no changes made.'); return }
+      confirmActive = true
+    }
     try {
       const res: any = await apiPost(`/api/v1/bookings/${id}/reschedule`,
-        { new_availability_slot_id: rescheduleSlotId, reason: rescheduleReason || 'Parent reschedule' }, token, `resch-${crypto.randomUUID()}`)
+        { new_availability_slot_id: rescheduleSlotId, reason: rescheduleReason || 'Parent reschedule', confirm_active_bookings: confirmActive }, token, `resch-${crypto.randomUUID()}`)
       const newId = res.data.booking.id
       setRescheduleResult(`Rescheduled to ${String(res.data.booking.scheduled_start).slice(0, 16)} — new booking ${newId.slice(0, 8)}… (pay the new booking; a paid old booking gets refund review)`)
       addLog(`Booking ${id.slice(0, 8)}… rescheduled → ${newId.slice(0, 8)}…`)
@@ -454,7 +462,7 @@ export default function ParentDashboardShell() {
           </select>
           <input placeholder="reschedule reason (min 3 chars)" value={rescheduleReason} onChange={e=>setRescheduleReason(e.target.value)} style={{width:'38%',padding:8,marginLeft:6}}/>
           <br/><br/>
-          <button onClick={()=>rescheduleBooking(bookingDetail.id)} disabled={!rescheduleSlotId || rescheduleReason.trim().length < 3}>Reschedule booking</button>
+          <button onClick={()=>rescheduleBooking(bookingDetail.id, bookingDetail.status)} disabled={!rescheduleSlotId || rescheduleReason.trim().length < 3}>Reschedule booking</button>
         </div>}
         {rescheduleResult && <p className="muted">{rescheduleResult}</p>}
       </div>}
