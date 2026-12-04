@@ -134,6 +134,20 @@ def teacher_subjects(request):
         return Response({"data": list_teacher_subjects(request.user.id), "request_id": getattr(request, "request_id", None)})
     return Response({"data": add_teacher_subject(request.user.id, request.data or {}, request_id=getattr(request, "request_id", None)), "request_id": getattr(request, "request_id", None)}, status=201)
 
+
+# R9 remainder — teacher-subject PATCH/DELETE (API §8.1).
+@api_view(["PATCH", "DELETE"])
+@require_roles("TEACHER")
+def teacher_subject_detail(request, teacher_subject_id: str):
+    from .services import update_teacher_subject, deactivate_teacher_subject
+    if request.method == "PATCH":
+        data = update_teacher_subject(request.user.id, teacher_subject_id, request.data or {},
+                                      request_id=getattr(request, "request_id", None))
+    else:
+        data = deactivate_teacher_subject(request.user.id, teacher_subject_id,
+                                          request_id=getattr(request, "request_id", None))
+    return Response({"data": data, "request_id": getattr(request, "request_id", None)})
+
 @api_view(["POST", "GET"])
 @require_roles("TEACHER")
 def teacher_availability_slots(request):

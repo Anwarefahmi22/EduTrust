@@ -21,6 +21,7 @@ urlpatterns = [
     path("parents/me", views.parents_me),                    # R8
     path("parents/me/dashboard", views.parents_me_dashboard),  # R8
     path("teachers/subjects", views.teacher_subjects),
+    path("teachers/subjects/<uuid:teacher_subject_id>", views.teacher_subject_detail),  # R9
     # R9: teacher availability rules (API §10.3–10.5)
     path("teachers/availability/rules", views.teacher_availability_rules),
     path("teachers/availability/rules/<uuid:rule_id>", views.teacher_availability_rule_detail),

@@ -186,6 +186,20 @@ def add_teacher_subject(user_id: str, data: dict, request_id: str | None = None)
     duration = data.get("session_duration_minutes") or 60
     if not subject_id or not academic_level_id or not amount:
         raise ApiError("VALIDATION_ERROR", "subject_id, academic_level_id, and price amount are required.", 400)
+    # R9 remainder: mirror the DDL CHECKs so bad input is 400, not a DB 500.
+    try:
+        if Decimal(str(amount)) <= 0:
+            raise ValueError
+    except Exception:
+        raise ApiError("VALIDATION_ERROR", "price amount must be greater than 0.", 400, {"field": "price_amount"})
+    try:
+        duration = int(duration)
+    except Exception:
+        raise ApiError("VALIDATION_ERROR", "session_duration_minutes must be an integer.", 400,
+                       {"field": "session_duration_minutes"})
+    if duration < 30 or duration > 240:
+        raise ApiError("VALIDATION_ERROR", "session_duration_minutes must be between 30 and 240.", 400,
+                       {"field": "session_duration_minutes"})
     with tx():
         row = fetchone(
             """
@@ -214,6 +228,129 @@ def list_teacher_subjects(user_id: str) -> list[dict]:
         """,
         [teacher["id"]],
     )
+
+
+# ---------------------------------------------------------------------------
+# R9 remainder — Teacher-subject PATCH/DELETE (API §8.1/§8.3).
+#
+# Recorded decisions (2026-08 session instruction — most sensible defaults):
+# - PATCH /teachers/subjects/:id updates the commercial fields of the
+#   offering: price_amount (or price{amount}) and session_duration_minutes,
+#   plus is_active (reactivation after a deactivate). subject_id /
+#   academic_level_id are NOT mutable: the bookings table has a composite
+#   FK (teacher_subject_id, teacher_id, subject_id, academic_level_id) that
+#   would break for existing bookings — a different subject/level is a new
+#   offering (delete + create). Bounds mirror the DDL CHECKs (price > 0,
+#   duration 30–240) so bad input is 400, not a DB 500.
+# - DELETE /teachers/subjects/:id is a SOFT DEACTIVATE (is_active=false),
+#   exactly as §8.1 states ("Deactivate offering"). Idempotent. The
+#   existing consumers (search, public profile, hold) already filter
+#   ts.is_active, so a deactivated offering stops appearing and stops being
+#   bookable immediately. Existing bookings are NOT touched — they carry
+#   their own subject tuple and price; when future active bookings exist the
+#   response carries future_bookings_active + warning
+#   "FUTURE_BOOKED_UNAFFECTED" (same convention as the R9 rules PATCH).
+# - Both actions emit TEACHER_PROFILE_UPDATED on entity teacher_subject
+#   (§8.1 event column; the same event add_teacher_subject writes).
+# - Ownership: own rows only; a foreign or missing row is 404
+#   RESOURCE_NOT_FOUND (never reveal other teachers' rows).
+# - The add path (add_teacher_subject) now validates the same bounds —
+#   previously a 600-minute duration would 500 on the DB CHECK.
+# ---------------------------------------------------------------------------
+def _teacher_subject_row(teacher_id: str, teacher_subject_id: str, for_update: bool = False) -> dict:
+    row = fetchone(
+        """
+        SELECT id::text, teacher_id::text, subject_id::text, academic_level_id::text,
+               price_amount::text, currency, session_duration_minutes, is_active
+        FROM edutrust.teacher_subjects WHERE id=%s AND teacher_id=%s
+        """ + ("FOR UPDATE" if for_update else ""),
+        [teacher_subject_id, teacher_id],
+    )
+    if not row:
+        raise ApiError("RESOURCE_NOT_FOUND", "Teacher subject not found.", 404)
+    return row
+
+
+def update_teacher_subject(user_id: str, teacher_subject_id: str, data: dict, request_id: str | None = None) -> dict:
+    teacher = current_teacher_profile(user_id)
+    with tx():
+        current = _teacher_subject_row(teacher["id"], teacher_subject_id, for_update=True)
+        amount = data.get("price_amount")
+        if amount is None and isinstance(data.get("price"), dict):
+            amount = data["price"].get("amount")
+        duration = data.get("session_duration_minutes")
+        is_active = data.get("is_active")
+        set_parts, params = [], []
+        if amount is not None:
+            try:
+                price = Decimal(str(amount))
+            except Exception:
+                raise ApiError("VALIDATION_ERROR", "price amount must be a number.", 400, {"field": "price_amount"})
+            if price <= 0:
+                raise ApiError("VALIDATION_ERROR", "price amount must be greater than 0.", 400, {"field": "price_amount"})
+            set_parts.append("price_amount = %s")
+            params.append(price)
+        if duration is not None:
+            try:
+                duration = int(duration)
+            except Exception:
+                raise ApiError("VALIDATION_ERROR", "session_duration_minutes must be an integer.", 400,
+                               {"field": "session_duration_minutes"})
+            if duration < 30 or duration > 240:
+                raise ApiError("VALIDATION_ERROR", "session_duration_minutes must be between 30 and 240.", 400,
+                               {"field": "session_duration_minutes"})
+            set_parts.append("session_duration_minutes = %s")
+            params.append(duration)
+        if is_active is not None:
+            if not isinstance(is_active, bool):
+                raise ApiError("VALIDATION_ERROR", "is_active must be a boolean.", 400, {"field": "is_active"})
+            set_parts.append("is_active = %s")
+            params.append(is_active)
+        if not set_parts:
+            return current
+        params.append(teacher_subject_id)
+        row = fetchone(
+            f"""
+            UPDATE edutrust.teacher_subjects SET {', '.join(set_parts)}, updated_at=now()
+            WHERE id=%s
+            RETURNING id::text, teacher_id::text, subject_id::text, academic_level_id::text,
+                      price_amount::text, currency, session_duration_minutes, is_active
+            """,
+            params,
+        )
+        write_event("TEACHER_PROFILE_UPDATED", "teacher_subject", row["id"], actor_user_id=user_id,
+                    actor_role="TEACHER", request_id=request_id,
+                    metadata={"fields": [p.split(" =")[0] for p in set_parts]})
+    return row
+
+
+def deactivate_teacher_subject(user_id: str, teacher_subject_id: str, request_id: str | None = None) -> dict:
+    teacher = current_teacher_profile(user_id)
+    with tx():
+        row = _teacher_subject_row(teacher["id"], teacher_subject_id, for_update=True)
+        future_bookings = fetchone(
+            """
+            SELECT count(*)::int AS n FROM edutrust.bookings
+            WHERE teacher_subject_id=%s AND status IN ('HELD','PAYMENT_PENDING','BOOKED') AND scheduled_start > now()
+            """,
+            [teacher_subject_id],
+        )["n"]
+        updated = fetchone(
+            """
+            UPDATE edutrust.teacher_subjects SET is_active=false, updated_at=now()
+            WHERE id=%s
+            RETURNING id::text, teacher_id::text, subject_id::text, academic_level_id::text,
+                      price_amount::text, currency, session_duration_minutes, is_active
+            """,
+            [teacher_subject_id],
+        )
+        write_event("TEACHER_PROFILE_UPDATED", "teacher_subject", teacher_subject_id, actor_user_id=user_id,
+                    actor_role="TEACHER", request_id=request_id,
+                    metadata={"action": "TEACHER_SUBJECT_DEACTIVATED", "future_bookings_active": future_bookings})
+    result = {"teacher_subject": updated, "future_bookings_active": future_bookings}
+    if future_bookings:
+        result["warning"] = "FUTURE_BOOKED_UNAFFECTED"
+    return result
 
 
 def create_availability_slot(user_id: str, data: dict, request_id: str | None = None) -> dict:

@@ -32,6 +32,9 @@ export default function TeacherDashboardShell() {
   const [ruleResult, setRuleResult] = useState('')
   const [mySlots, setMySlots] = useState<any[]>([])
   const [mySubjects, setMySubjects] = useState<any[]>([])
+  const [subjEditId, setSubjEditId] = useState('')
+  const [subjPrice, setSubjPrice] = useState('')
+  const [subjDuration, setSubjDuration] = useState('')
   const [bookingsRows, setBookingsRows] = useState<any[]>([])
   const [sessionsRows, setSessionsRows] = useState<any[]>([])
   const [tSessionId, setTSessionId] = useState('')
@@ -157,6 +160,31 @@ export default function TeacherDashboardShell() {
     const res: any = await apiGet('/api/v1/teachers/subjects', token)
     setMySubjects(res.data || [])
     addLog(`My subjects: ${(res.data || []).length}`)
+  }
+  function editSubject(s: any) {
+    setSubjEditId(s.id); setSubjPrice(String(s.price_amount)); setSubjDuration(String(s.session_duration_minutes))
+  }
+  async function saveSubject() {
+    if (!subjEditId) return
+    try {
+      await apiPatch(`/api/v1/teachers/subjects/${subjEditId}`,
+        { price_amount: subjPrice, session_duration_minutes: Number(subjDuration) }, token)
+      addLog(`Offering ${subjEditId.slice(0, 8)}… updated`)
+      setSubjEditId('')
+      await loadMySubjects()
+    } catch (e: any) { addLog(`Offering update rejected: ${e.message}`) }
+  }
+  async function toggleSubject(id: string, active: boolean) {
+    try {
+      if (active) {
+        await apiPatch(`/api/v1/teachers/subjects/${id}`, { is_active: true }, token)
+        addLog(`Offering ${id.slice(0, 8)}… reactivated`)
+      } else {
+        const res: any = await apiRequest(`/api/v1/teachers/subjects/${id}`, { method: 'DELETE', token })
+        addLog(`Offering ${id.slice(0, 8)}… deactivated${res.data.warning ? ` (${res.data.warning}, ${res.data.future_bookings_active} future booking(s) kept)` : ''}`)
+      }
+      await loadMySubjects()
+    } catch (e: any) { addLog(`Offering action rejected: ${e.message}`) }
   }
   async function loadMyRules() {
     const res: any = await apiGet('/api/v1/teachers/availability/rules', token)
@@ -284,7 +312,29 @@ export default function TeacherDashboardShell() {
           {taxonomy.academic_levels.map(l=><option key={l.id} value={l.id}>{l.code} — {l.name}</option>)}
         </select>
         <br/><br/><button className="primary" onClick={addSubject} disabled={!token||!subjectId||!levelId}>Add subject</button>
-        {mySubjects.length > 0 && <ul style={{marginTop:8}}>{mySubjects.map(s=><li key={s.id} className="muted">{s.subject_code || s.subject_id?.slice(0,8)} / {s.academic_level_code || s.academic_level_id?.slice(0,8)} — {s.price_amount} {s.currency}{s.is_active===false?' (inactive)':''}</li>)}</ul>}
+        {mySubjects.length > 0 && <table style={{width:'100%',marginTop:10,borderCollapse:'collapse'}}>
+          <thead><tr style={{textAlign:'left',borderBottom:'1px solid #ccc'}}>
+            <th style={{padding:6}}>Offering</th><th style={{padding:6}}>Price</th><th style={{padding:6}}>Min</th><th style={{padding:6}}>Active</th><th style={{padding:6}}></th>
+          </tr></thead>
+          <tbody>{mySubjects.map(s=><tr key={s.id} style={{borderBottom:'1px solid #eee'}}>
+            <td style={{padding:6}} className="muted">{s.subject_code || s.subject_id?.slice(0,8)} / {s.academic_level_code || s.academic_level_id?.slice(0,8)}</td>
+            <td style={{padding:6}}>{subjEditId === s.id
+              ? <input value={subjPrice} onChange={e=>setSubjPrice(e.target.value)} style={{width:90,padding:6}}/>
+              : `${s.price_amount} ${s.currency}`}</td>
+            <td style={{padding:6}}>{subjEditId === s.id
+              ? <input value={subjDuration} onChange={e=>setSubjDuration(e.target.value)} style={{width:60,padding:6}}/>
+              : s.session_duration_minutes}</td>
+            <td style={{padding:6}}>{s.is_active ? '✓' : '—'}</td>
+            <td style={{padding:6}}>
+              {subjEditId === s.id
+                ? <button className="primary" onClick={saveSubject}>save</button>
+                : <button onClick={()=>editSubject(s)}>edit</button>}
+              {' '}{s.is_active
+                ? <button onClick={()=>toggleSubject(s.id, false)}>deactivate</button>
+                : <button onClick={()=>toggleSubject(s.id, true)}>reactivate</button>}
+            </td>
+          </tr>)}</tbody>
+        </table>}
       </div>
       <div className="card"><h2>4. Availability rules (R9)</h2>
         <p className="muted">Recurring weekly rules generate concrete slots (28-day horizon). Edits are prospective — booked sessions are never altered.</p>
