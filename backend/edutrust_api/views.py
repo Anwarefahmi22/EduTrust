@@ -108,6 +108,24 @@ def teachers_me(request):
     data = update_teacher_profile(request.user.id, request.data or {}, request_id=getattr(request, "request_id", None))
     return Response({"data": data, "request_id": getattr(request, "request_id", None)})
 
+
+# R8 — parent completion (API §6.2–6.3 + PRD §8.1).
+@api_view(["GET", "PATCH"])
+@require_roles("PARENT")
+def parents_me(request):
+    from .services import get_parent_me, update_parent_me
+    if request.method == "GET":
+        return Response({"data": get_parent_me(request.user.id), "request_id": getattr(request, "request_id", None)})
+    data = update_parent_me(request.user.id, request.data or {}, request_id=getattr(request, "request_id", None))
+    return Response({"data": data, "request_id": getattr(request, "request_id", None)})
+
+
+@api_view(["GET"])
+@require_roles("PARENT")
+def parents_me_dashboard(request):
+    from .services import get_parent_dashboard
+    return Response({"data": get_parent_dashboard(request.user.id), "request_id": getattr(request, "request_id", None)})
+
 @api_view(["POST", "GET"])
 @require_roles("TEACHER")
 def teacher_subjects(request):

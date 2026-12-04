@@ -1,6 +1,6 @@
 'use client'
 import { useState } from 'react'
-import { apiGet, apiPost } from '../../lib/api'
+import { apiGet, apiPatch, apiPost } from '../../lib/api'
 
 // Frontend Flow Audit v1.0 — the five named flows (search, book, pay,
 // session report, disputes) are rendered end-to-end on this page against
@@ -243,6 +243,40 @@ export default function ParentDashboardShell() {
     } catch (e: any) { addLog(`Dispute detail rejected: ${e.message}`) }
   }
 
+  // ---- R8: account & dashboard ----
+  const [profile, setProfile] = useState<any | null>(null)
+  const [pLang, setPLang] = useState('ar')
+  const [pName, setPName] = useState('')
+  const [pPhone, setPPhone] = useState('')
+  const [pEmail, setPEmail] = useState('')
+  const [profileResult, setProfileResult] = useState('')
+  const [dashboard, setDashboard] = useState<any | null>(null)
+
+  async function loadProfile() {
+    try {
+      const res: any = await apiGet('/api/v1/parents/me', token)
+      setProfile(res.data); setPLang(res.data.preferred_language || 'ar')
+      setPName(res.data.full_name || ''); setPPhone(res.data.phone_e164 || ''); setPEmail(res.data.email || '')
+      addLog('Parent profile loaded')
+    } catch (e: any) { addLog(`Profile load rejected: ${e.message}`) }
+  }
+  async function saveProfile() {
+    try {
+      const res: any = await apiPatch('/api/v1/parents/me',
+        { preferred_language: pLang, full_name: pName, phone_e164: pPhone || undefined, email: pEmail || undefined }, token)
+      setProfile(res.data)
+      setProfileResult('Profile saved' + (res.data.email ? ` · login email is now ${res.data.email}` : ''))
+      addLog('Parent profile updated')
+    } catch (e: any) { setProfileResult(`Save rejected: ${e.message}`); addLog(`Profile save rejected: ${e.message}`) }
+  }
+  async function loadDashboard() {
+    try {
+      const res: any = await apiGet('/api/v1/parents/me/dashboard', token)
+      setDashboard(res.data)
+      addLog(`Dashboard: ${res.data.students.count} student(s), ${res.data.bookings.action_required} action-required booking(s)`)
+    } catch (e: any) { addLog(`Dashboard rejected: ${e.message}`) }
+  }
+
   // ---- Notifications ----
   async function loadNotifications() {
     const res: any = await apiGet('/api/v1/notifications', token)
@@ -271,6 +305,35 @@ export default function ParentDashboardShell() {
       <div className="card"><h2>3. Taxonomy</h2><button className="primary" onClick={loadTaxonomy}>Load subjects &amp; levels</button>
         <p className="muted">{taxonomy.subjects.length ? `${taxonomy.subjects.length} subjects · ${taxonomy.academic_levels.length} levels` : 'Loads the IDs used by search filters'}</p>
       </div>
+    </section>
+
+    {/* ---- R8: ACCOUNT & DASHBOARD ---- */}
+    <section className="card"><span className="badge info">R8 — Account &amp; dashboard</span><h2>My account</h2>
+      <p className="muted">Profile (name, phone/email, preferred language — ar/fr/en) and the parent dashboard summary (API §6.2–6.3). Changing email or phone changes your login identifier and is logged as a security event.</p>
+      <button className="primary" onClick={loadProfile} disabled={!token}>Load profile</button>{' '}
+      <button onClick={loadDashboard} disabled={!token}>Load dashboard</button>
+      {profile && <div style={{marginTop:10}}>
+        <select value={pLang} onChange={e=>setPLang(e.target.value)} style={{padding:8}}>
+          {[['ar','العربية'],['fr','Français'],['en','English']].map(([v,l])=><option key={v} value={v}>{l} ({v})</option>)}
+        </select>
+        <input placeholder="full name" value={pName} onChange={e=>setPName(e.target.value)} style={{width:'28%',padding:8,marginLeft:6}}/>
+        <input placeholder="phone (E.164)" value={pPhone} onChange={e=>setPPhone(e.target.value)} style={{width:'22%',padding:8,marginLeft:6}}/>
+        <input placeholder="email" value={pEmail} onChange={e=>setPEmail(e.target.value)} style={{width:'28%',padding:8,marginLeft:6}}/>
+        <br/><br/>
+        <button className="primary" onClick={saveProfile} disabled={!pName.trim()}>Save profile</button>
+        {profileResult && <p className="muted">{profileResult}</p>}
+      </div>}
+      {dashboard && <table style={{width:'100%',marginTop:12,borderCollapse:'collapse'}}>
+        <tbody>
+          <tr style={{borderBottom:'1px solid #eee'}}><td style={{padding:6}}><b>Students</b></td><td style={{padding:6}} className="muted">{dashboard.students.count} active</td>
+            <td style={{padding:6}}><b>Bookings</b></td><td style={{padding:6}} className="muted">{dashboard.bookings.upcoming} upcoming · {dashboard.bookings.action_required} action-required · {dashboard.bookings.completed} completed · {dashboard.bookings.cancelled} cancelled</td></tr>
+          <tr style={{borderBottom:'1px solid #eee'}}><td style={{padding:6}}><b>Sessions</b></td><td style={{padding:6}} className="muted">{dashboard.sessions.scheduled} scheduled · {dashboard.sessions.completed} completed</td>
+            <td style={{padding:6}}><b>Reviews pending</b></td><td style={{padding:6}} className="muted">{dashboard.reviews.pending}</td></tr>
+          <tr style={{borderBottom:'1px solid #eee'}}><td style={{padding:6}}><b>Open disputes</b></td><td style={{padding:6}} className="muted">{dashboard.disputes.open}</td>
+            <td style={{padding:6}}><b>Unread notifications</b></td><td style={{padding:6}} className="muted">{dashboard.notifications.unread}</td></tr>
+          <tr><td style={{padding:6}}><b>Next session</b></td><td colSpan={3} style={{padding:6}} className="muted">{dashboard.next_session ? `${String(dashboard.next_session.scheduled_start).slice(0,16)} (${dashboard.next_session.status})` : 'none scheduled'}</td></tr>
+        </tbody>
+      </table>}
     </section>
 
     {/* ---- SEARCH FLOW ---- */}

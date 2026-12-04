@@ -417,6 +417,165 @@ def _idempotency_complete(scope: str, actor_user_id: str, key: str, response_sta
     )
 
 
+# ---------------------------------------------------------------------------
+# R8 — Parent completion (API §6.2–6.3 + PRD §8.1): profile read/update +
+# dashboard summary.
+#
+# Recorded decisions (2026-08 session instruction — most sensible defaults):
+# - GET /parents/me returns the contract fields (id, user_id, full_name,
+#   preferred_language, created_at) plus phone_e164/email (PRD §8.1: the
+#   parent manages name, phone/email and language — they must be readable).
+# - PATCH /parents/me accepts preferred_language (allowlist ar/fr/en — the
+#   platform's trilingual content model; parent_profiles default 'ar'),
+#   full_name, phone_e164, email (PRD §8.1 authorizes name + phone/email;
+#   §6.3 shows language under "non-sensitive profile fields"). Email is
+#   normalized lowercase like registration; uniqueness conflicts -> 409
+#   EMAIL_IN_USE / PHONE_IN_USE; empty values -> 400. Unknown/empty PATCH
+#   returns the current profile (same convention as update_teacher_profile).
+#   (phone_e164 is public.citext, same as registration inserts.)
+# - Events (§6.1: "ADMIN_ACTION only if admin; otherwise optional profile
+#   event"; the event_type enum has no PARENT_PROFILE_UPDATED and
+#   migrations are frozen): no ledger event for name/language edits;
+#   changing a LOGIN IDENTIFIER (email/phone) writes SECURITY_EVENT to the
+#   Event Ledger (PRD §8.1: "Sensitive actions are logged in Event
+#   Ledger"). The endpoint is PARENT-only, so the admin branch never
+#   applies here.
+# - Dashboard (§6.1 is a one-liner — "Parent dashboard summary", no event;
+#   shape defined here as the sensible default): lightweight counts + the
+#   next upcoming session —
+#   students{count(ACTIVE)}; bookings{action_required(HELD/PAYMENT_PENDING),
+#   upcoming(future BOOKED), completed, cancelled(CANCELLED/EXPIRED)};
+#   sessions{scheduled, completed}; reviews{pending = completed sessions
+#   without a review}; disputes{open(OPEN/UNDER_REVIEW via the parent's
+#   bookings OR sessions)}; notifications{unread(status != READ)};
+#   next_session = soonest SCHEDULED session (id/status/window) or null.
+# ---------------------------------------------------------------------------
+_PARENT_LANGUAGES = ("ar", "fr", "en")
+
+
+def get_parent_me(user_id: str) -> dict:
+    row = fetchone(
+        """
+        SELECT pp.id::text, pp.user_id::text, u.full_name, pp.preferred_language,
+               u.phone_e164::text, u.email::text, pp.created_at
+        FROM edutrust.parent_profiles pp
+        JOIN edutrust.users u ON u.id = pp.user_id
+        WHERE pp.user_id = %s
+        """,
+        [user_id],
+    )
+    if not row:
+        raise ApiError("RESOURCE_NOT_FOUND", "Parent profile not found.", 404)
+    return row
+
+
+def update_parent_me(user_id: str, data: dict, request_id: str | None = None) -> dict:
+    allowed = {"preferred_language", "full_name", "phone_e164", "email"}
+    updates = {k: v for k, v in (data or {}).items() if k in allowed}
+    if not updates:
+        return get_parent_me(user_id)
+    if "preferred_language" in updates and updates["preferred_language"] not in _PARENT_LANGUAGES:
+        raise ApiError("VALIDATION_ERROR", "preferred_language must be one of ar, fr, en.", 400,
+                       {"field": "preferred_language"})
+    if "full_name" in updates and not (str(updates["full_name"]) or "").strip():
+        raise ApiError("VALIDATION_ERROR", "full_name cannot be empty.", 400, {"field": "full_name"})
+    email_value = phone_value = None
+    if "email" in updates:
+        email_value = (str(updates["email"]) or "").strip().lower() or None
+        if not email_value:
+            raise ApiError("VALIDATION_ERROR", "email cannot be empty.", 400, {"field": "email"})
+    if "phone_e164" in updates:
+        phone_value = (str(updates["phone_e164"]) or "").strip() or None
+        if not phone_value:
+            raise ApiError("VALIDATION_ERROR", "phone_e164 cannot be empty.", 400, {"field": "phone_e164"})
+    with tx():
+        if email_value and fetchone("SELECT id FROM edutrust.users WHERE lower(email::text) = lower(%s) AND id <> %s",
+                                    [email_value, user_id]):
+            raise ApiError("EMAIL_IN_USE", "This email is already registered.", 409)
+        if phone_value and fetchone("SELECT id FROM edutrust.users WHERE phone_e164::text = %s AND id <> %s",
+                                    [phone_value, user_id]):
+            raise ApiError("PHONE_IN_USE", "This phone number is already registered.", 409)
+        name_value = (str(updates["full_name"]) or "").strip() if "full_name" in updates else None
+        if "full_name" in updates:
+            execute("UPDATE edutrust.users SET full_name=%s, updated_at=now() WHERE id=%s", [name_value, user_id])
+        if email_value is not None:
+            execute("UPDATE edutrust.users SET email=%s, updated_at=now() WHERE id=%s", [email_value, user_id])
+        if phone_value is not None:
+            execute("UPDATE edutrust.users SET phone_e164=%s, updated_at=now() WHERE id=%s", [phone_value, user_id])
+        if "preferred_language" in updates:
+            execute("UPDATE edutrust.parent_profiles SET preferred_language=%s, updated_at=now() WHERE user_id=%s",
+                    [updates["preferred_language"], user_id])
+        identifier_fields = [f for f in ("email", "phone_e164") if f in updates]
+        if identifier_fields:
+            write_event("SECURITY_EVENT", "user", user_id, actor_user_id=user_id, actor_role="PARENT",
+                        request_id=request_id, metadata={"action": "LOGIN_IDENTIFIER_CHANGED", "fields": identifier_fields})
+    return get_parent_me(user_id)
+
+
+def get_parent_dashboard(user_id: str) -> dict:
+    parent = fetchone("SELECT id::text FROM edutrust.parent_profiles WHERE user_id=%s", [user_id])
+    if not parent:
+        raise ApiError("RESOURCE_NOT_FOUND", "Parent profile not found.", 404)
+    pid = parent["id"]
+    students = fetchone(
+        "SELECT count(*)::int AS n FROM edutrust.student_profiles WHERE parent_id=%s AND status='ACTIVE'", [pid])
+    bookings = fetchone(
+        """
+        SELECT count(*) FILTER (WHERE status IN ('HELD','PAYMENT_PENDING'))::int AS action_required,
+               count(*) FILTER (WHERE status='BOOKED' AND scheduled_start >= now())::int AS upcoming,
+               count(*) FILTER (WHERE status='COMPLETED')::int AS completed,
+               count(*) FILTER (WHERE status IN ('CANCELLED','EXPIRED'))::int AS cancelled
+        FROM edutrust.bookings WHERE parent_id=%s
+        """,
+        [pid],
+    )
+    sessions = fetchone(
+        """
+        SELECT count(*) FILTER (WHERE status='SCHEDULED')::int AS scheduled,
+               count(*) FILTER (WHERE status='COMPLETED')::int AS completed
+        FROM edutrust.sessions WHERE parent_id=%s
+        """,
+        [pid],
+    )
+    reviews_pending = fetchone(
+        """
+        SELECT count(*)::int AS n FROM edutrust.sessions s
+        WHERE s.parent_id=%s AND s.status='COMPLETED'
+          AND NOT EXISTS (SELECT 1 FROM edutrust.reviews r WHERE r.session_id = s.id)
+        """,
+        [pid],
+    )
+    disputes_open = fetchone(
+        """
+        SELECT count(*)::int AS n FROM edutrust.disputes d
+        WHERE d.status IN ('OPEN','UNDER_REVIEW')
+          AND (d.booking_id IN (SELECT id FROM edutrust.bookings WHERE parent_id=%s)
+               OR d.session_id IN (SELECT id FROM edutrust.sessions WHERE parent_id=%s))
+        """,
+        [pid, pid],
+    )
+    unread = fetchone(
+        "SELECT count(*)::int AS n FROM edutrust.notifications WHERE user_id=%s AND status <> 'READ'", [user_id])
+    next_session = fetchone(
+        """
+        SELECT id::text, status::text, scheduled_start, scheduled_end
+        FROM edutrust.sessions WHERE parent_id=%s AND status='SCHEDULED'
+        ORDER BY scheduled_start LIMIT 1
+        """,
+        [pid],
+    )
+    return {
+        "students": {"count": students["n"]},
+        "bookings": {"action_required": bookings["action_required"], "upcoming": bookings["upcoming"],
+                     "completed": bookings["completed"], "cancelled": bookings["cancelled"]},
+        "sessions": {"scheduled": sessions["scheduled"], "completed": sessions["completed"]},
+        "reviews": {"pending": reviews_pending["n"]},
+        "disputes": {"open": disputes_open["n"]},
+        "notifications": {"unread": unread["n"]},
+        "next_session": next_session,
+    }
+
+
 def hold_booking(parent_user_id: str, data: dict, idempotency_key: str | None, request_id: str | None = None) -> dict:
     import json
     request_hash = hashlib.sha256(json.dumps(data or {}, sort_keys=True).encode()).hexdigest()
