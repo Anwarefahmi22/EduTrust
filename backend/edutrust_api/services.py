@@ -2702,6 +2702,8 @@ _IN_APP_COPY = {
     "DISPUTE_UNDER_REVIEW": "Dispute under review",
     "DISPUTE_CANCELLED": "Dispute cancelled",
     "ACCOUNT_SUSPENSION_RECOMMENDED": "Account suspension recommended",
+    # R-AD account deletion.
+    "ACCOUNT_DELETED": "Account deleted",
 }
 
 _EVENT_TYPE_ENUM_VALUES = frozenset({
@@ -3291,6 +3293,171 @@ def update_admin_user(admin_user_id: str, roles: list[str], target_user_id: str,
     row = fetchone("SELECT id::text, full_name, email::text AS email, phone_e164::text AS phone_e164, status::text, created_at, updated_at FROM edutrust.users WHERE id=%s", [target_user_id])
     row["roles"] = _user_roles_text(target_user_id)
     return {"user": row}
+
+
+# ---- Account deletion (R-AD: soft delete + erasure, Security plan §12) ----
+
+ACCOUNT_DELETION_BLOCK_STATUSES = {
+    "bookings": ("HELD", "PAYMENT_PENDING", "BOOKED"),
+    "refunds": ("REQUESTED", "APPROVED", "PROVIDER_PENDING"),
+    "payouts": ("PENDING", "ELIGIBLE", "PROCESSING"),
+}
+
+
+def _account_deletion_blockers(target_user_id: str) -> dict:
+    """Active obligations that must be closed before an account may be deleted
+    (R-AD D3). Counts only — no data mutation."""
+    counts = fetchone(
+        """
+        SELECT
+          (SELECT count(*) FROM edutrust.bookings b
+             WHERE b.status IN ('HELD','PAYMENT_PENDING','BOOKED')
+               AND (b.parent_id IN (SELECT id FROM edutrust.parent_profiles WHERE user_id=%s)
+                 OR b.teacher_id IN (SELECT id FROM edutrust.teacher_profiles WHERE user_id=%s))) AS active_bookings,
+          (SELECT count(*) FROM edutrust.disputes d
+             WHERE d.opened_by_user_id=%s AND d.status IN ('OPEN','UNDER_REVIEW')) AS open_disputes,
+          (SELECT count(*) FROM edutrust.refunds r
+             JOIN edutrust.payments p ON p.id=r.payment_id
+             JOIN edutrust.bookings b ON b.id=p.booking_id
+             JOIN edutrust.parent_profiles pp ON pp.id=b.parent_id
+             WHERE pp.user_id=%s AND r.status IN ('REQUESTED','APPROVED','PROVIDER_PENDING')) AS pending_refunds,
+          (SELECT count(*) FROM edutrust.payouts po
+             WHERE po.teacher_id IN (SELECT id FROM edutrust.teacher_profiles WHERE user_id=%s)
+               AND po.status IN ('PENDING','ELIGIBLE','PROCESSING')) AS pending_payouts
+        """,
+        [target_user_id, target_user_id, target_user_id, target_user_id, target_user_id],
+    )
+    return dict(counts)
+
+
+def _erase_account(target_user_id: str) -> None:
+    """Soft delete + PII erasure (R-AD D1): status DELETED, deleted_at stamped,
+    identity fields erased. Every business row (bookings/payments/refunds/
+    ledger/events/sessions/reviews/students/disputes) is preserved — the state
+    machines forbid deleting financial/trust records. Teacher listings are
+    delisted with anonymized display name. The users table CHECK requires at
+    least one contact channel (`phone_e164 IS NOT NULL OR email IS NOT NULL`),
+    so email becomes a deterministic non-deliverable tombstone
+    `deleted-<user_id>@deleted.invalid` (.invalid = RFC 2606 reserved) and
+    phone is NULLed; password_hash is NULLed (login impossible on top of the
+    DELETED status)."""
+    execute(
+        """
+        UPDATE edutrust.users
+        SET status='DELETED', deleted_at=now(), full_name='Deleted User',
+            email=%s, phone_e164=NULL, password_hash=NULL, updated_at=now()
+        WHERE id=%s
+        """,
+        [f"deleted-{target_user_id}@deleted.invalid", target_user_id],
+    )
+    execute(
+        """
+        UPDATE edutrust.teacher_profiles
+        SET public_name='Deleted Teacher', bio=NULL, service_area=NULL,
+            listing_status='SUSPENDED', updated_at=now()
+        WHERE user_id=%s
+        """,
+        [target_user_id],
+    )
+
+
+def _account_deletion_response(target_user_id: str, changed: bool) -> dict:
+    row = fetchone("SELECT id::text, status::text, deleted_at FROM edutrust.users WHERE id=%s", [target_user_id])
+    return {"user": {"id": row["id"], "status": row["status"], "deleted_at": row["deleted_at"]},
+            "changed": changed, "anonymized": changed}
+
+
+def delete_own_account(user_id: str, roles: list[str], data: dict, idempotency_key: str | None, request_id: str | None = None) -> dict:
+    """POST /account/delete (R-AD) — self-service soft delete. NOTE'd defaults:
+      - any authenticated role may delete their own account;
+      - blockers (D3): active bookings / open disputes / pending refunds /
+        pending payouts -> 409 ACCOUNT_DELETION_BLOCKED with per-reason counts;
+      - DELETED is terminal (R10: JWT rejects DELETED everywhere); re-applying
+        is an idempotent 200 changed:false (R10 status convention);
+      - audited: ADMIN_ACTION ACCOUNT_DELETED + ADMIN_ACCESS security event
+        (account lifecycle is security-relevant); OPS/ADMIN triage notified;
+      - Idempotency-Key optional (SM 'Recommended' precedent), replay-safe."""
+    import json
+    reason = str(data.get("reason") or "").strip() or None
+    actor_role = "ADMIN" if "ADMIN" in roles else ("OPS" if "OPS" in roles else ("SUPPORT" if "SUPPORT" in roles else ("PARENT" if "PARENT" in roles else "TEACHER")))
+    request_hash = hashlib.sha256(json.dumps({"user_id": user_id, "reason": reason}, sort_keys=True).encode()).hexdigest()
+    with tx():
+        replay = None
+        if idempotency_key:
+            replay = _idempotency_begin("account_delete", user_id, idempotency_key, request_hash, "/api/v1/account/delete")
+        if replay:
+            return replay["response_body"]
+        target = fetchone("SELECT id::text, status::text FROM edutrust.users WHERE id=%s FOR UPDATE", [user_id])
+        if target["status"] == "DELETED":
+            response = _account_deletion_response(user_id, changed=False)
+        else:
+            blockers = _account_deletion_blockers(user_id)
+            if any(blockers.values()):
+                raise ApiError("ACCOUNT_DELETION_BLOCKED",
+                               "Close active obligations before deleting the account.", 409,
+                               {k: v for k, v in blockers.items() if v})
+            _erase_account(user_id)
+            response = _account_deletion_response(user_id, changed=True)
+        if response["changed"]:
+            write_event("ADMIN_ACTION", "user", user_id, actor_user_id=user_id, actor_role=actor_role,
+                        request_id=request_id, metadata={"action": "ACCOUNT_DELETED", "target_user_id": user_id,
+                                                         "self_service": True, "reason": reason})
+            write_security_event("ADMIN_ACCESS", user_id=user_id, severity=2,
+                                 metadata={"entity": "user", "target_user_id": user_id, "action": "ACCOUNT_DELETED",
+                                           "self_service": True, "request_id": request_id})
+            _notify_ops_admin_all("ACCOUNT_DELETED", "user", user_id)
+        if idempotency_key:
+            _idempotency_complete("account_delete", user_id, idempotency_key, 200, response, "user", user_id)
+        return response
+
+
+def admin_delete_user(admin_user_id: str, roles: list[str], target_user_id: str, data: dict, idempotency_key: str | None, request_id: str | None = None) -> dict:
+    """POST /admin/users/:id/delete (R-AD) — ADMIN-only account deletion.
+    NOTE'd defaults: an ADMIN may not delete ANOTHER ADMIN account (privilege
+    guard — no admin-kicks-admin escalation; self-deletion goes through the
+    self-service path or is allowed here when target == actor); SUSPENDED
+    accounts ARE deletable (moderation case); same blockers/erasure/audit as
+    the self-service path (actor marked admin)."""
+    import json
+    if "ADMIN" not in roles:
+        raise ApiError("FORBIDDEN", "Deleting user accounts requires ADMIN authority.", 403)
+    # The URL converter passes user_id as a uuid.UUID; normalize to str for the
+    # plain-json idempotency canonical (VS8/resolve_dispute convention).
+    target_user_id = str(target_user_id)
+    reason = str(data.get("reason") or "").strip() or None
+    request_hash = hashlib.sha256(json.dumps({"target_user_id": target_user_id, "reason": reason}, sort_keys=True).encode()).hexdigest()
+    with tx():
+        replay = None
+        if idempotency_key:
+            replay = _idempotency_begin("account_delete", admin_user_id, idempotency_key, request_hash,
+                                        f"/api/v1/admin/users/{target_user_id}/delete")
+        if replay:
+            return replay["response_body"]
+        target = fetchone("SELECT id::text, status::text FROM edutrust.users WHERE id=%s FOR UPDATE", [target_user_id])
+        if not target:
+            raise ApiError("RESOURCE_NOT_FOUND", "User not found.", 404)
+        if target_user_id != admin_user_id and "ADMIN" in _user_roles_text(target_user_id):
+            raise ApiError("FORBIDDEN", "An ADMIN account cannot be deleted by another ADMIN.", 403)
+        if target["status"] == "DELETED":
+            response = _account_deletion_response(target_user_id, changed=False)
+        else:
+            blockers = _account_deletion_blockers(target_user_id)
+            if any(blockers.values()):
+                raise ApiError("ACCOUNT_DELETION_BLOCKED",
+                               "Close active obligations before deleting the account.", 409,
+                               {k: v for k, v in blockers.items() if v})
+            _erase_account(target_user_id)
+            response = _account_deletion_response(target_user_id, changed=True)
+        if response["changed"]:
+            write_event("ADMIN_ACTION", "user", target_user_id, actor_user_id=admin_user_id, actor_role="ADMIN",
+                        request_id=request_id, metadata={"action": "ACCOUNT_DELETED", "target_user_id": target_user_id,
+                                                         "self_service": False, "reason": reason})
+            write_security_event("ADMIN_ACCESS", user_id=admin_user_id, severity=2,
+                                 metadata={"entity": "user", "target_user_id": target_user_id, "action": "ACCOUNT_DELETED",
+                                           "self_service": False, "request_id": request_id})
+        if idempotency_key:
+            _idempotency_complete("account_delete", admin_user_id, idempotency_key, 200, response, "user", target_user_id)
+        return response
 
 # ---- Vertical Slice 3 session execution / report services ----
 

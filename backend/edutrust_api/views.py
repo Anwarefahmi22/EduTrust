@@ -468,6 +468,24 @@ def admin_users_reactivate(request, user_id: str):
     return Response({"data": result, "request_id": getattr(request, "request_id", None)})
 
 
+@api_view(["POST"])
+@require_roles("ADMIN")
+def admin_users_delete(request, user_id: str):
+    from .services import admin_delete_user
+    data = admin_delete_user(request.user.id, request.user.roles, user_id, request.data or {}, request.headers.get("Idempotency-Key"), request_id=getattr(request, "request_id", None))
+    return Response({"data": data, "request_id": getattr(request, "request_id", None)})
+
+
+# ---- R-AD account deletion (self-service) ----
+
+@api_view(["POST"])
+@require_roles("PARENT", "TEACHER", "SUPPORT", "OPS", "ADMIN")
+def account_delete(request):
+    from .services import delete_own_account
+    data = delete_own_account(request.user.id, request.user.roles, request.data or {}, request.headers.get("Idempotency-Key"), request_id=getattr(request, "request_id", None))
+    return Response({"data": data, "request_id": getattr(request, "request_id", None)})
+
+
 # ---- R10M admin user management (list/detail/update) ----
 
 @api_view(["GET"])

@@ -63,6 +63,17 @@ export default function TeacherDashboardShell() {
   }
   async function registerLogin() { await apiPost('/api/v1/auth/register', { role:'TEACHER', full_name:'Teacher User', email, password }); const res:any=await apiPost('/api/v1/auth/login',{identifier:email,password}); setToken(res.data.access_token); addLog('Teacher logged in') }
   async function updateProfile() { const res:any=await apiPatch('/api/v1/teachers/me',{ bio:'Mathematics tutor', teaching_modes:['ONLINE']}, token); addLog(`Profile ${res.data.public_name}`) }
+  // R-AD account deletion: soft delete + erasure (teacher listing is delisted
+  // and anonymized). Blocked by active bookings / open disputes / pending payouts.
+  async function deleteAccount() {
+    const reason = window.prompt('Deletion reason (optional). This ERASES your identity data and delists your profile. Continue?')
+    if (reason === null) return
+    try {
+      await apiPost('/api/v1/account/delete', { reason: reason.trim() || undefined }, token, `del-${crypto.randomUUID()}`)
+      addLog('Account deleted — identity erased, listing delisted')
+      setToken('')
+    } catch (e: any) { addLog(`Account deletion rejected: ${e.message}`) }
+  }
   async function addSubject() { const res:any=await apiPost('/api/v1/teachers/subjects',{subject_id:subjectId, academic_level_id:levelId, price:{amount:'2000.00'}, session_duration_minutes:60},token); addLog(`Subject added ${res.data.id}`) }
   async function createSlot() { const starts=new Date(Date.now()+7*86400000).toISOString(); const ends=new Date(Date.now()+7*86400000+3600000).toISOString(); const res:any=await apiPost('/api/v1/teachers/availability/slots',{starts_at:starts, ends_at:ends, mode:'ONLINE'},token); addLog(`Slot ${res.data.id}`) }
   async function bookings() { const res:any=await apiGet('/api/v1/bookings?scope=teacher',token); setBookingsRows(res.data || []); addLog(`Teacher bookings ${res.data.length}`) }
@@ -311,7 +322,13 @@ export default function TeacherDashboardShell() {
     <section className="card"><span className="badge warning">Teacher vertical slice</span><h1>Teacher Dashboard</h1><p className="muted">DEV only. Configure subject IDs from seeded taxonomy.</p></section>
     <section className="grid">
       <div className="card"><h2>1. Login</h2><input value={email} onChange={e=>setEmail(e.target.value)} style={{width:'100%',padding:8}}/><br/><br/><button className="primary" onClick={registerLogin}>Register/Login</button></div>
-      <div className="card"><h2>2. Profile</h2><button className="primary" onClick={updateProfile} disabled={!token}>Update profile</button></div>
+      <div className="card"><h2>2. Profile</h2><button className="primary" onClick={updateProfile} disabled={!token}>Update profile</button>
+        <div style={{marginTop:16,border:'1px solid #e11',borderRadius:8,padding:10}}>
+          <b style={{color:'#c22'}}>Danger zone — delete my account</b>
+          <p className="muted">Soft delete with identity erasure; your listing is delisted and anonymized. Blocked while active bookings, open disputes or pending payouts exist. Cannot be undone.</p>
+          <button onClick={deleteAccount} disabled={!token} style={{background:'#c22',color:'#fff',padding:'6px 12px',border:0,borderRadius:6}}>Delete my account</button>
+        </div>
+      </div>
       <div className="card"><h2>3. Subject/Pricing</h2>
         <button onClick={loadTaxonomy} disabled={!token}>Load taxonomy</button> <button onClick={loadMySubjects} disabled={!token}>My subjects</button>
         <br/><br/>

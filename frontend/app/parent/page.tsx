@@ -283,6 +283,20 @@ export default function ParentDashboardShell() {
       addLog('Parent profile updated')
     } catch (e: any) { setProfileResult(`Save rejected: ${e.message}`); addLog(`Profile save rejected: ${e.message}`) }
   }
+  // R-AD account deletion: soft delete + PII erasure. Blocked while active
+  // bookings / open disputes / pending refunds exist (the API tells us which).
+  async function deleteAccount() {
+    const reason = window.prompt('Deletion reason (optional). This ERASES your identity data (name, email, phone) and cannot be undone. Continue?')
+    if (reason === null) return
+    try {
+      await apiPost('/api/v1/account/delete', { reason: reason.trim() || undefined }, token, `del-${crypto.randomUUID()}`)
+      addLog('Account deleted — identity erased, access revoked')
+      setToken('')
+    } catch (e: any) {
+      setProfileResult(`Deletion blocked/rejected: ${e.message}`)
+      addLog(`Account deletion rejected: ${e.message}`)
+    }
+  }
   async function loadDashboard() {
     try {
       const res: any = await apiGet('/api/v1/parents/me/dashboard', token)
@@ -337,6 +351,11 @@ export default function ParentDashboardShell() {
         <button className="primary" onClick={saveProfile} disabled={!pName.trim()}>Save profile</button>
         {profileResult && <p className="muted">{profileResult}</p>}
       </div>}
+      <div style={{marginTop:16,border:'1px solid #e11',borderRadius:8,padding:10}}>
+        <b style={{color:'#c22'}}>Danger zone — delete my account</b>
+        <p className="muted">Soft delete with identity erasure (name, email, phone are removed; booking/payment history is kept for legal/finance records). Blocked while you have active bookings, open disputes or pending refunds — the rejection lists what to close first. Cannot be undone.</p>
+        <button onClick={deleteAccount} disabled={!token} style={{background:'#c22',color:'#fff',padding:'6px 12px',border:0,borderRadius:6}}>Delete my account</button>
+      </div>
       {dashboard && <table style={{width:'100%',marginTop:12,borderCollapse:'collapse'}}>
         <tbody>
           <tr style={{borderBottom:'1px solid #eee'}}><td style={{padding:6}}><b>Students</b></td><td style={{padding:6}} className="muted">{dashboard.students.count} active</td>

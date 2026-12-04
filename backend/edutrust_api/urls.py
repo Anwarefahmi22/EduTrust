@@ -110,6 +110,8 @@ urlpatterns = [
     path("admin/users/<uuid:user_id>", views.admin_users_detail),
     path("admin/users/<uuid:user_id>/suspend", views.admin_users_suspend),
     path("admin/users/<uuid:user_id>/reactivate", views.admin_users_reactivate),
+    path("admin/users/<uuid:user_id>/delete", views.admin_users_delete),
+    path("account/delete", views.account_delete),
 
     # Vertical Slice 8: refund operations (DEV mock)
     path("payments/<uuid:payment_id>/refund", views.payments_refund),

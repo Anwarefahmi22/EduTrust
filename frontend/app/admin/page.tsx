@@ -106,6 +106,21 @@ export default function AdminDashboardShell() {
       await viewUser(uid)
     } catch (e: any) { setUmResult(`Update rejected: ${e.message}`); addLog(`User update rejected: ${e.message}`) }
   }
+
+  // R-AD: ADMIN account deletion (soft delete + erasure). ADMIN targets are
+  // guarded server-side (no admin-kicks-admin); blocked while obligations exist.
+  async function deleteUser(uid: string) {
+    const reason = window.prompt('Deletion reason (optional). This ERASES the user identity (name, email, phone) and cannot be undone. Continue?')
+    if (reason === null) return
+    try {
+      const res: any = await apiPost(`/api/v1/admin/users/${uid}/delete`, { reason: reason.trim() || undefined }, token, `del-${crypto.randomUUID()}`)
+      const d = res.data || {}
+      setUmResult(`delete → ${d.user?.status || 'unknown'}${d.changed ? ' (identity erased)' : ' (no change)'}`)
+      addLog(`User ${uid.slice(0, 8)}… deleted — ACCOUNT_DELETED audited`)
+      setUmDetail(null)
+      await loadUsers()
+    } catch (e: any) { setUmResult(`Delete rejected: ${e.message}`); addLog(`User delete rejected: ${e.message}`) }
+  }
   const [jobResult, setJobResult] = useState('')
   const [dResolution, setDResolution] = useState('')
   const [dAction, setDAction] = useState('')
@@ -711,6 +726,7 @@ export default function AdminDashboardShell() {
           {' '}<a href="#" onClick={(e)=>{e.preventDefault();viewUser(u.id)}}>detail</a>
           {' '}<a href="#" onClick={(e)=>{e.preventDefault();userStatusAction('suspend', u.id)}}>suspend</a>
           {' '}<a href="#" onClick={(e)=>{e.preventDefault();userStatusAction('reactivate', u.id)}}>reactivate</a>
+          {!(u.roles || []).includes('ADMIN') && <>{' '}<a href="#" onClick={(e)=>{e.preventDefault();deleteUser(u.id)}}>delete</a></>}
         </li>
       ))}</ul>
       {umDetail && <div>
@@ -723,6 +739,9 @@ export default function AdminDashboardShell() {
         </p>
         <input value={umName} onChange={e=>setUmName(e.target.value)} style={{width:280,padding:8}}/>{' '}
         <button onClick={()=>renameUser(umDetail.id)} disabled={!token}>Update full_name</button>
+        {!(umDetail.roles || []).includes('ADMIN') && (
+          <button onClick={()=>deleteUser(umDetail.id)} disabled={!token} style={{background:'#c22',color:'#fff',padding:'6px 12px',border:0,borderRadius:6,marginLeft:8}}>Delete account</button>
+        )}
       </div>}
       <br/>
       <input placeholder="reason for suspend/reactivate (optional, audited)" value={umReason} onChange={e=>setUmReason(e.target.value)} style={{width:'100%',padding:8}}/>
