@@ -3148,6 +3148,150 @@ def reactivate_user(admin_user_id: str, roles: list[str], target_user_id: str, r
     return _set_user_status(admin_user_id, roles, target_user_id, "ACTIVE", "USER_REACTIVATED",
                             ("SUSPENDED",), reason, request_id)
 
+
+# ---- Admin user management (R10M: list/detail/update around the R10 status ops) ----
+
+USER_STATUSES = ("PENDING", "ACTIVE", "SUSPENDED", "DELETED")
+USER_ROLE_NAMES = ("TEACHER", "PARENT", "SUPPORT", "OPS", "ADMIN")
+
+
+def _user_roles_text(target_user_id: str) -> list[str]:
+    return [r["role"] for r in fetchall("SELECT role::text AS role FROM edutrust.user_roles WHERE user_id=%s ORDER BY role", [target_user_id])]
+
+
+def list_admin_users(user_id: str, roles: list[str], params: dict, request_id: str | None = None) -> dict:
+    """GET /admin/users (R10M — NOTE'd default: the API spec has no users-list
+    endpoint, but §21.6 suspend/reactivate is unusable at scale without a user
+    lookup, and every admin monitor surface (§21.2/§21.3/§21.4) follows this
+    audited-read + keyset-pagination pattern). Filters: status, role, q
+    (name/email ILIKE). Reads audited (ADMIN_ACTION READ_USER_LIST +
+    ADMIN_ACCESS, R13 precedent)."""
+    actor_role = "ADMIN" if "ADMIN" in roles else ("OPS" if "OPS" in roles else "SUPPORT")
+    write_event("ADMIN_ACTION", "users", None, actor_user_id=user_id, actor_role=actor_role,
+                request_id=request_id, metadata={"action": "READ_USER_LIST", "admin_list": True})
+    write_security_event("ADMIN_ACCESS", user_id=user_id, severity=2, metadata={"entity": "users", "request_id": request_id})
+    conds: list[str] = []
+    sql_params: list = []
+    status = str(params.get("status") or "").strip().upper()
+    if status:
+        if status not in USER_STATUSES:
+            raise ApiError("VALIDATION_ERROR", f"status must be one of {sorted(USER_STATUSES)}.", 400, {"field": "status"})
+        conds.append("u.status::text=%s")
+        sql_params.append(status)
+    role = str(params.get("role") or "").strip().upper()
+    if role:
+        if role not in USER_ROLE_NAMES:
+            raise ApiError("VALIDATION_ERROR", f"role must be one of {sorted(USER_ROLE_NAMES)}.", 400, {"field": "role"})
+        conds.append("EXISTS (SELECT 1 FROM edutrust.user_roles ur WHERE ur.user_id=u.id AND ur.role::text=%s)")
+        sql_params.append(role)
+    q = str(params.get("q") or "").strip()
+    if q:
+        conds.append("(u.full_name ILIKE %s OR u.email ILIKE %s)")
+        like = f"%{q}%"
+        sql_params.extend([like, like])
+    cursor = str(params.get("cursor") or "").strip()
+    if cursor:
+        conds.append("u.created_at < (SELECT created_at FROM edutrust.users WHERE id=%s)")
+        sql_params.append(cursor)
+    try:
+        limit = max(1, min(int(params.get("limit") or 20), 100))
+    except (TypeError, ValueError):
+        limit = 20
+    where = f"WHERE {' AND '.join(conds)}" if conds else ""
+    rows = fetchall(
+        f"""
+        SELECT u.id::text, u.full_name, u.email::text AS email, u.phone_e164::text AS phone_e164,
+               u.status::text, u.created_at, u.updated_at
+        FROM edutrust.users u
+        {where}
+        ORDER BY u.created_at DESC, u.id DESC
+        LIMIT %s
+        """,
+        sql_params + [limit + 1],
+    )
+    has_more = len(rows) > limit
+    items = rows[:limit]
+    for it in items:
+        it["roles"] = _user_roles_text(it["id"])
+    return {
+        "data": items,
+        "pagination": {"limit": limit, "next_cursor": items[-1]["id"] if has_more else None, "has_more": has_more},
+    }
+
+
+def get_admin_user(user_id: str, roles: list[str], target_user_id: str, request_id: str | None = None) -> dict:
+    """GET /admin/users/:id (R10M) — identity + roles + profile refs + activity
+    counts. Reads audited (ADMIN_ACTION READ_USER_DETAIL + ADMIN_ACCESS)."""
+    actor_role = "ADMIN" if "ADMIN" in roles else ("OPS" if "OPS" in roles else "SUPPORT")
+    row = fetchone(
+        """
+        SELECT u.id::text, u.full_name, u.email::text AS email, u.phone_e164::text AS phone_e164,
+               u.status::text, u.created_at, u.updated_at
+        FROM edutrust.users u WHERE u.id=%s
+        """,
+        [target_user_id],
+    )
+    if not row:
+        raise ApiError("RESOURCE_NOT_FOUND", "User not found.", 404)
+    write_event("ADMIN_ACTION", "user", target_user_id, actor_user_id=user_id, actor_role=actor_role,
+                request_id=request_id, metadata={"action": "READ_USER_DETAIL", "target_user_id": target_user_id})
+    write_security_event("ADMIN_ACCESS", user_id=user_id, severity=2,
+                         metadata={"entity": "user", "target_user_id": target_user_id, "request_id": request_id})
+    parent_row = fetchone("SELECT id::text, preferred_language::text AS preferred_language FROM edutrust.parent_profiles WHERE user_id=%s", [target_user_id])
+    teacher_row = fetchone("SELECT id::text, verification_status::text AS verification_status, listing_status::text AS listing_status FROM edutrust.teacher_profiles WHERE user_id=%s", [target_user_id])
+    counts = fetchone(
+        """
+        SELECT
+          (SELECT count(*) FROM edutrust.bookings b
+             WHERE b.parent_id IN (SELECT id FROM edutrust.parent_profiles WHERE user_id=%s)
+                OR b.teacher_id IN (SELECT id FROM edutrust.teacher_profiles WHERE user_id=%s)) AS bookings_count,
+          (SELECT count(*) FROM edutrust.sessions s
+             WHERE s.parent_id IN (SELECT id FROM edutrust.parent_profiles WHERE user_id=%s)
+                OR s.teacher_id IN (SELECT id FROM edutrust.teacher_profiles WHERE user_id=%s)) AS sessions_count,
+          (SELECT count(*) FROM edutrust.disputes d WHERE d.opened_by_user_id=%s) AS disputes_opened,
+          (SELECT count(*) FROM edutrust.disputes d WHERE d.opened_by_user_id=%s AND d.status IN ('OPEN','UNDER_REVIEW')) AS disputes_open
+        """,
+        [target_user_id] * 6,
+    )
+    return {
+        "data": {
+            **row,
+            "roles": _user_roles_text(target_user_id),
+            "parent_profile": parent_row,
+            "teacher_profile": teacher_row,
+            "counts": dict(counts),
+        }
+    }
+
+
+def update_admin_user(admin_user_id: str, roles: list[str], target_user_id: str, data: dict, request_id: str | None = None) -> dict:
+    """PATCH /admin/users/:id (R10M) — ADMIN-only. NOTE'd default: `full_name`
+    is the only mutable field. Roles/email/phone are intentionally immutable
+    (role change = security-critical capability with no spec; email/phone =
+    account-recovery flow). Status stays server-derived via suspend/reactivate
+    — no client-supplied status (VS9 convention). Audited ADMIN_ACTION
+    USER_UPDATED."""
+    if "ADMIN" not in roles:
+        raise ApiError("FORBIDDEN", "Updating user records requires ADMIN authority.", 403)
+    full_name = (data.get("full_name") or "").strip()
+    if not full_name:
+        raise ApiError("VALIDATION_ERROR", "full_name is required (only mutable field).", 400, {"field": "full_name"})
+    if len(full_name) < 3:
+        raise ApiError("VALIDATION_ERROR", "full_name must be at least 3 characters.", 400, {"field": "full_name"})
+    with tx():
+        target = fetchone("SELECT id::text, full_name FROM edutrust.users WHERE id=%s FOR UPDATE", [target_user_id])
+        if not target:
+            raise ApiError("RESOURCE_NOT_FOUND", "User not found.", 404)
+        execute("UPDATE edutrust.users SET full_name=%s, updated_at=now() WHERE id=%s", [full_name, target_user_id])
+    write_event("ADMIN_ACTION", "user", target_user_id, actor_user_id=admin_user_id, actor_role="ADMIN",
+                request_id=request_id, metadata={"action": "USER_UPDATED", "target_user_id": target_user_id,
+                                                 "fields": ["full_name"], "before": target["full_name"], "after": full_name})
+    write_security_event("ADMIN_ACCESS", user_id=admin_user_id, severity=2,
+                         metadata={"entity": "user", "target_user_id": target_user_id, "action": "USER_UPDATED", "request_id": request_id})
+    row = fetchone("SELECT id::text, full_name, email::text AS email, phone_e164::text AS phone_e164, status::text, created_at, updated_at FROM edutrust.users WHERE id=%s", [target_user_id])
+    row["roles"] = _user_roles_text(target_user_id)
+    return {"user": row}
+
 # ---- Vertical Slice 3 session execution / report services ----
 
 def _session_access_row(session_id: str) -> dict:

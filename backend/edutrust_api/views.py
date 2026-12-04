@@ -468,6 +468,28 @@ def admin_users_reactivate(request, user_id: str):
     return Response({"data": result, "request_id": getattr(request, "request_id", None)})
 
 
+# ---- R10M admin user management (list/detail/update) ----
+
+@api_view(["GET"])
+@require_roles("SUPPORT", "OPS", "ADMIN")
+def admin_users_list(request):
+    from .services import list_admin_users
+    result = list_admin_users(request.user.id, request.user.roles, request.query_params, request_id=getattr(request, "request_id", None))
+    return Response({"data": result["data"], "pagination": result["pagination"], "request_id": getattr(request, "request_id", None)})
+
+
+@api_view(["GET", "PATCH"])
+@require_roles("SUPPORT", "OPS", "ADMIN")
+def admin_users_detail(request, user_id: str):
+    from .services import get_admin_user, update_admin_user
+    if request.method == "GET":
+        result = get_admin_user(request.user.id, request.user.roles, user_id, request_id=getattr(request, "request_id", None))
+        return Response({"data": result["data"], "request_id": getattr(request, "request_id", None)})
+    # service enforces ADMIN-only for mutations (route is shared with the read)
+    result = update_admin_user(request.user.id, request.user.roles, user_id, request.data or {}, request_id=getattr(request, "request_id", None))
+    return Response({"data": result, "request_id": getattr(request, "request_id", None)})
+
+
 # ---- R11 (reads-only sub-scope, approved 2026-08) Ledger administration reads ----
 # Architecture API 14.5: GET /admin/ledger/transactions + GET /admin/ledger/transactions/:id
 # (OPS/ADMIN, audited). POST /admin/ledger/reversals is NOT approved (reversal

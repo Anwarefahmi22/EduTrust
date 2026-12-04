@@ -1,6 +1,6 @@
 'use client'
 import { useState } from 'react'
-import { apiGet, apiPost } from '../../lib/api'
+import { apiGet, apiPost, apiPatch } from '../../lib/api'
 
 export default function AdminDashboardShell() {
   const [email, setEmail] = useState('admin-dev@example.com')
@@ -45,9 +45,67 @@ export default function AdminDashboardShell() {
   const [payDetailFor, setPayDetailFor] = useState('')
   const [payDetailError, setPayDetailError] = useState('')
   const [notifyResult, setNotifyResult] = useState('')
-  const [suspUid, setSuspUid] = useState('')
-  const [suspReason, setSuspReason] = useState('')
-  const [suspResult, setSuspResult] = useState('')
+  // R10M admin user management (list/detail/update) + R10 status ops.
+  const [umQ, setUmQ] = useState('')
+  const [umStatus, setUmStatus] = useState('')
+  const [umRole, setUmRole] = useState('')
+  const [umRows, setUmRows] = useState<any[]>([])
+  const [umMeta, setUmMeta] = useState('')
+  const [umDetail, setUmDetail] = useState<any | null>(null)
+  const [umName, setUmName] = useState('')
+  const [umReason, setUmReason] = useState('')
+  const [umResult, setUmResult] = useState('')
+
+  async function loadUsers() {
+    const qs = new URLSearchParams()
+    if (umQ.trim()) qs.set('q', umQ.trim())
+    if (umStatus) qs.set('status', umStatus)
+    if (umRole) qs.set('role', umRole)
+    const s = qs.toString()
+    try {
+      const res: any = await apiGet(`/api/v1/admin/users${s ? `?${s}` : ''}`, token)
+      setUmRows(res.data || [])
+      const p = res.pagination || {}
+      setUmMeta(`${res.data?.length || 0} shown · keyset pagination${p.has_more ? ' (has_more)' : ''} — reads audited`)
+      addLog(`Users loaded: ${res.data?.length || 0} — access audited`)
+    } catch (e: any) { setUmResult(`Load rejected: ${e.message}`); addLog(`Users load rejected: ${e.message}`) }
+  }
+
+  async function viewUser(uid: string) {
+    try {
+      const res: any = await apiGet(`/api/v1/admin/users/${uid}`, token)
+      setUmDetail(res.data)
+      setUmName(res.data.full_name || '')
+    } catch (e: any) { setUmResult(`Detail rejected: ${e.message}`); addLog(`User detail rejected: ${e.message}`) }
+  }
+
+  // R10 user status ops (ADMIN only). Suspended users are rejected on every
+  // authenticated request immediately (existing sessions included); login is
+  // blocked until reactivation. Sessions are not revoked.
+  async function userStatusAction(action: 'suspend' | 'reactivate', uid: string) {
+    const body: any = umReason.trim() ? { reason: umReason.trim() } : {}
+    try {
+      const res: any = await apiPost(`/api/v1/admin/users/${uid}/${action}`, body, token)
+      const d = res.data || {}
+      setUmResult(`${action} → ${d.user?.status || 'unknown'}${d.changed ? '' : ' (no change)'}`)
+      addLog(`User ${action}: ${uid.slice(0, 8)}… → ${d.user?.status}${d.changed ? '' : ' (no change)'} — access audited`)
+      await loadUsers()
+      await viewUser(uid)
+    } catch (e: any) { setUmResult(`${action} rejected: ${e.message}`); addLog(`User ${action} rejected: ${e.message}`) }
+  }
+
+  // R10M: admin correction of full_name (the only mutable field — roles/email/
+  // phone are immutable by contract; status changes go through the R10 ops).
+  async function renameUser(uid: string) {
+    if (umName.trim().length < 3) { setUmResult('full_name must be at least 3 characters'); return }
+    try {
+      await apiPatch(`/api/v1/admin/users/${uid}`, { full_name: umName.trim() }, token)
+      setUmResult(`full_name updated → "${umName.trim()}"`)
+      addLog(`User ${uid.slice(0, 8)}… renamed — USER_UPDATED audited`)
+      await loadUsers()
+      await viewUser(uid)
+    } catch (e: any) { setUmResult(`Update rejected: ${e.message}`); addLog(`User update rejected: ${e.message}`) }
+  }
   const [jobResult, setJobResult] = useState('')
   const [dResolution, setDResolution] = useState('')
   const [dAction, setDAction] = useState('')
@@ -325,22 +383,6 @@ export default function AdminDashboardShell() {
       setNotifyResult(`Delivered ${d.delivered ?? 0} · failed ${d.failed ?? 0} · kept (scheduled) ${d.skipped_scheduled ?? 0}`)
       addLog(`Notification worker: delivered ${d.delivered ?? 0}, failed ${d.failed ?? 0}, scheduled ${d.skipped_scheduled ?? 0} — access audited`)
     } catch (e: any) { setNotifyResult(`Worker rejected: ${e.message}`); addLog(`Notification worker rejected: ${e.message}`) }
-  }
-
-  // R10 user suspension (ADMIN only). Suspended users are rejected on every
-  // authenticated request immediately (existing sessions included); login is
-  // blocked until reactivation. Find a user's id from /admin/events (audit
-  // trail) or the admin bookings/disputes reads.
-  async function userStatusAction(action: 'suspend' | 'reactivate') {
-    const uid = suspUid.trim()
-    if (!/^[0-9a-f-]{36}$/i.test(uid)) { setSuspResult('Enter a valid user id (UUID)'); return }
-    const body: any = suspReason.trim() ? { reason: suspReason.trim() } : {}
-    try {
-      const res: any = await apiPost(`/api/v1/admin/users/${uid}/${action}`, body, token)
-      const d = res.data || {}
-      setSuspResult(`${action} → ${d.user?.status || 'unknown'}${d.changed ? '' : ' (no change)'}`)
-      addLog(`User ${action}: ${uid.slice(0, 8)}… → ${d.user?.status}${d.changed ? '' : ' (no change)'} — access audited`)
-    } catch (e: any) { setSuspResult(`${action} rejected: ${e.message}`); addLog(`User ${action} rejected: ${e.message}`) }
   }
 
   // R15 job 1 (Planning §11): hold expiry — expire stale HELD bookings past
@@ -651,14 +693,40 @@ export default function AdminDashboardShell() {
       {notifyResult && <p className="muted">{notifyResult}</p>}
       <p className="muted">Run is audited (ADMIN_ACTION + ADMIN_ACCESS). No external SMS/email/push in non-production (OPS-POL-009: in-app only).</p>
     </section>
-    <section className="card"><span className="badge warning">R10 — User suspension (ADMIN)</span><h2>User status</h2>
-      <p className="muted">Suspend/reactivate a user (Architecture 21.6). Suspension takes effect immediately — the user is rejected on every authenticated request (existing sessions included) and cannot log in until reactivated. Sessions are not revoked, so reactivation restores access without re-login. Find a user id from the event ledger (<code>/admin/events</code>) or the admin bookings/disputes reads. Audited (ADMIN_ACTION + ADMIN_ACCESS).</p>
-      <input placeholder="user id (UUID)" value={suspUid} onChange={e=>setSuspUid(e.target.value)} style={{width:'100%',padding:8}}/>
-      <input placeholder="reason (optional, recorded in the audit trail)" value={suspReason} onChange={e=>setSuspReason(e.target.value)} style={{width:'100%',padding:8,marginTop:8}}/>
-      <br/><br/>
-      <button onClick={()=>userStatusAction('suspend')} disabled={!token}>Suspend</button>{' '}
-      <button onClick={()=>userStatusAction('reactivate')} disabled={!token}>Reactivate</button>
-      {suspResult && <p className="muted">{suspResult}</p>}
+    <section className="card"><span className="badge warning">R10M — User management (ADMIN/SUPPORT/OPS reads)</span><h2>User management</h2>
+      <p className="muted">Find and manage users (list/detail reads: SUPPORT/OPS/ADMIN, audited; mutations: ADMIN only). Suspension takes effect immediately — the user is rejected on every authenticated request (existing sessions included) and cannot log in until reactivated. Sessions are not revoked, so reactivation restores access without re-login. <code>full_name</code> is the only editable field (roles/email/phone immutable by contract; status changes go through suspend/reactivate).</p>
+      <input placeholder="search name or email…" value={umQ} onChange={e=>setUmQ(e.target.value)} style={{width:260,padding:8}}/>{' '}
+      <select value={umStatus} onChange={e=>setUmStatus(e.target.value)} style={{padding:8}}>
+        <option value="">any status</option>
+        {['PENDING', 'ACTIVE', 'SUSPENDED', 'DELETED'].map(s=><option key={s} value={s}>{s}</option>)}
+      </select>{' '}
+      <select value={umRole} onChange={e=>setUmRole(e.target.value)} style={{padding:8}}>
+        <option value="">any role</option>
+        {['TEACHER', 'PARENT', 'SUPPORT', 'OPS', 'ADMIN'].map(r=><option key={r} value={r}>{r}</option>)}
+      </select>{' '}
+      <button className="primary" onClick={loadUsers} disabled={!token}>Load users</button>
+      {umMeta && <p className="muted">{umMeta}</p>}
+      <ul>{umRows.map(u => (
+        <li key={u.id}>{u.full_name} — <code>{u.email}</code> · <b>{u.status}</b> · {(u.roles || []).join(',')}
+          {' '}<a href="#" onClick={(e)=>{e.preventDefault();viewUser(u.id)}}>detail</a>
+          {' '}<a href="#" onClick={(e)=>{e.preventDefault();userStatusAction('suspend', u.id)}}>suspend</a>
+          {' '}<a href="#" onClick={(e)=>{e.preventDefault();userStatusAction('reactivate', u.id)}}>reactivate</a>
+        </li>
+      ))}</ul>
+      {umDetail && <div>
+        <h3>{umDetail.full_name} — {umDetail.status}</h3>
+        <p className="muted">id <code>{umDetail.id}</code> · email <code>{umDetail.email}</code> · phone {umDetail.phone_e164 || '—'} · roles {(umDetail.roles || []).join(',')} · joined {String(umDetail.created_at).slice(0,10)}</p>
+        <p className="muted">
+          {umDetail.parent_profile ? `parent profile ${umDetail.parent_profile.id.slice(0,8)}… · ` : ''}
+          {umDetail.teacher_profile ? `teacher profile ${umDetail.teacher_profile.id.slice(0,8)}… (verification: ${umDetail.teacher_profile.verification_status}, listing: ${umDetail.teacher_profile.listing_status}) · ` : ''}
+          bookings {umDetail.counts?.bookings_count} · sessions {umDetail.counts?.sessions_count} · disputes opened {umDetail.counts?.disputes_opened} (open: {umDetail.counts?.disputes_open})
+        </p>
+        <input value={umName} onChange={e=>setUmName(e.target.value)} style={{width:280,padding:8}}/>{' '}
+        <button onClick={()=>renameUser(umDetail.id)} disabled={!token}>Update full_name</button>
+      </div>}
+      <br/>
+      <input placeholder="reason for suspend/reactivate (optional, audited)" value={umReason} onChange={e=>setUmReason(e.target.value)} style={{width:'100%',padding:8}}/>
+      {umResult && <p className="muted">{umResult}</p>}
     </section>
     <section className="card"><span className="badge warning">R15 — Background jobs (DEV triggers)</span><h2>Jobs</h2>
       <p className="muted">Manual OPS/ADMIN triggers for the Planning §11 background jobs (no scheduler in DEV — recurring execution is R21 infrastructure). Each run is idempotent and safe to retry, and audited (ADMIN_ACTION + ADMIN_ACCESS). All 8 jobs are implemented; 7 are triggered here (job 4 notification dispatch lives at <code>/internal/notifications/send-pending</code>).</p>

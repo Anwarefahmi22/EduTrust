@@ -106,6 +106,8 @@ urlpatterns = [
     path("disputes/<uuid:dispute_id>/cancel", views.disputes_cancel),
 
     # R10: user suspension (ADMIN only)
+    path("admin/users", views.admin_users_list),
+    path("admin/users/<uuid:user_id>", views.admin_users_detail),
     path("admin/users/<uuid:user_id>/suspend", views.admin_users_suspend),
     path("admin/users/<uuid:user_id>/reactivate", views.admin_users_reactivate),
 
