@@ -37,7 +37,7 @@ as covered only if the UI both calls the endpoint **and renders** its data
 | F3 | Teacher slots: `GET /teachers/availability/slots` + `block/unblock` unused. | MED | Slots table with block/unblock on `/teacher` |
 | F4 | `GET /admin/ledger/transactions` + detail unused (pay/audit story). | MED | Ledger card on `/admin` |
 | F5 | Contract `GET /availability/search` (API §10.2) is **not implemented** in the backend; `teachers/search` covers the need (rows embed `slot_id`). | INFO | Noted; no backend change (search rows are the approved mechanism) |
-| F6 | Booking cancel / reschedule (API §11): **cancel implemented in R4** (`POST /bookings/:id/cancel` + UI on all three pages — see `EduTrust_R4_Cancellation_Implementation_Report_v1.0.md`); reschedule (§11.7) is R5, not implemented. | INFO | R4 shipped; R5 noted |
+| F6 | Booking cancel / reschedule (API §11): **both implemented** — R4 `POST /bookings/:id/cancel` and R5 `POST /bookings/:id/reschedule` (cancel + linked new booking, §11.7 option 1) with UI on all three pages (`EduTrust_R4_Cancellation_Implementation_Report_v1.0.md`, `EduTrust_R5_Reschedule_Implementation_Report_v1.0.md`). | INFO | shipped |
 | F7 | Landing page is a link hub only (acceptable for the DEV shell). | INFO | unchanged |
 
 ## 4. Built in this commit (gap closure)

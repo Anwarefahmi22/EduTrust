@@ -215,6 +215,16 @@ def bookings_cancel(request, booking_id: str):
                           request.headers.get("Idempotency-Key"), request_id=getattr(request, "request_id", None))
     return Response({"data": data, "request_id": getattr(request, "request_id", None)})
 
+
+# R5 — booking reschedule (API §11.7 option 1: cancel + new linked booking).
+@api_view(["POST"])
+@require_roles("PARENT", "TEACHER", "OPS", "ADMIN")
+def bookings_reschedule(request, booking_id: str):
+    from .services import reschedule_booking
+    data = reschedule_booking(request.user.id, request.user.roles, booking_id, request.data or {},
+                              request.headers.get("Idempotency-Key"), request_id=getattr(request, "request_id", None))
+    return Response({"data": data, "request_id": getattr(request, "request_id", None)})
+
 @api_view(["GET"])
 def bookings_list(request):
     from .services import list_bookings_for_user

@@ -538,6 +538,38 @@ def get_booking_for_user(user_id: str, roles: list[str], booking_id: str) -> dic
     return row
 
 
+def _create_cancellation_refund(booking: dict, user_id: str, actor_role: str, reason: str,
+                               request_id: str | None, reason_code: str) -> str | None:
+    """Refund ELIGIBILITY for a cancelled paid booking (R4 D6 / R5 D6): a FULL
+    refund row in REQUESTED on the latest CONFIRMED payment. Approval and
+    amounts stay in the VS8 OPS refund workflow. An existing active refund on
+    the payment is reused, never duplicated. Returns the refund id or None."""
+    payment = fetchone(
+        "SELECT id::text, amount::text, currency, provider FROM edutrust.payments WHERE booking_id=%s AND status='CONFIRMED' ORDER BY confirmed_at DESC",
+        [booking["id"]],
+    )
+    if not payment:
+        return None
+    existing = fetchone(
+        "SELECT id::text FROM edutrust.refunds WHERE payment_id=%s AND status IN ('REQUESTED','APPROVED','PROVIDER_PENDING','SUCCEEDED') ORDER BY created_at",
+        [payment["id"]],
+    )
+    if existing:
+        return existing["id"]
+    row = fetchone(
+        """
+        INSERT INTO edutrust.refunds (payment_id, booking_id, provider, refund_type, status, requested_amount, currency, reason, reason_code, idempotency_key, requested_by_user_id)
+        VALUES (%s,%s,%s,'FULL','REQUESTED',%s,%s,%s,%s,%s,%s)
+        RETURNING id::text
+        """,
+        [payment["id"], booking["id"], payment["provider"], payment["amount"], payment["currency"],
+         f"Cancellation: {reason}", reason_code, f"cancel-refund-{payment['id']}", user_id],
+    )
+    write_event("REFUND_REQUESTED", "refund", row["id"], actor_user_id=user_id, actor_role=actor_role,
+                request_id=request_id, metadata={"booking_id": booking["id"], "reason_code": reason_code})
+    return row["id"]
+
+
 # ---------------------------------------------------------------------------
 # R4 — Booking cancellation (API §11.6 + State Machines §6.3 side flows).
 #
@@ -638,30 +670,7 @@ def cancel_booking(user_id: str, roles: list[str], booking_id: str, data: dict,
         )
         refund_id = None
         if requested_refund and booking["status"] == "BOOKED":
-            payment = fetchone(
-                "SELECT id::text, amount::text, currency, provider FROM edutrust.payments WHERE booking_id=%s AND status='CONFIRMED' ORDER BY confirmed_at DESC",
-                [booking_id],
-            )
-            if payment:
-                existing = fetchone(
-                    "SELECT id::text FROM edutrust.refunds WHERE payment_id=%s AND status IN ('REQUESTED','APPROVED','PROVIDER_PENDING','SUCCEEDED') ORDER BY created_at",
-                    [payment["id"]],
-                )
-                if existing:
-                    refund_id = existing["id"]
-                else:
-                    row = fetchone(
-                        """
-                        INSERT INTO edutrust.refunds (payment_id, booking_id, provider, refund_type, status, requested_amount, currency, reason, reason_code, idempotency_key, requested_by_user_id)
-                        VALUES (%s,%s,%s,'FULL','REQUESTED',%s,%s,%s,'BOOKING_CANCELLED',%s,%s)
-                        RETURNING id::text
-                        """,
-                        [payment["id"], booking_id, payment["provider"], payment["amount"], payment["currency"],
-                         f"Cancellation: {reason}", f"cancel-refund-{payment['id']}", user_id],
-                    )
-                    refund_id = row["id"]
-                    write_event("REFUND_REQUESTED", "refund", refund_id, actor_user_id=user_id, actor_role=actor_role,
-                                request_id=request_id, metadata={"booking_id": booking_id, "reason_code": "BOOKING_CANCELLED"})
+            refund_id = _create_cancellation_refund(booking, user_id, actor_role, f"Cancellation: {reason}", request_id, "BOOKING_CANCELLED")
         write_event("BOOKING_CANCELLED", "booking", booking_id, actor_user_id=user_id, actor_role=actor_role,
                     request_id=request_id,
                     metadata={"reason": reason, "previous_status": booking["status"],
@@ -680,6 +689,157 @@ def cancel_booking(user_id: str, roles: list[str], booking_id: str, data: dict,
             "slot_released": True,
         }
         _idempotency_complete("booking_cancel", user_id, idempotency_key, 200, response, "booking", booking_id)
+        return response
+
+
+# ---------------------------------------------------------------------------
+# R5 — Booking reschedule (API §11.7). Model chosen (session instruction +
+# §11.7 option 1, "preferred for auditability"): CONTROLLED OPERATION = cancel
+# the old booking + create a new HELD booking, linked in event metadata. Not
+# a silent slot mutation.
+#
+# Recorded decisions (2026-08 session instruction — most sensible defaults):
+# - Actors: PARENT/TEACHER (own booking), OPS/ADMIN (any). §11.1's summary
+#   lists PARENT/TEACHER/OPS; ADMIN is included for operational parity with
+#   §11.6 cancel — hold is PARENT-only, so without ADMIN here an operator
+#   could not complete a reschedule through the API at all.
+# - Body: {"new_availability_slot_id", "reason" (>=3), "requested_refund"
+#   (optional, DEFAULT TRUE — a paid reschedule should not silently strand
+#   the old payment; set false to defer the decision)} + Idempotency-Key
+#   (booking_reschedule scope).
+# - New slot rules: must exist, belong to the SAME teacher (a time change,
+#   not a rebooking with someone else), be a different slot, start in the
+#   future, and be AVAILABLE (same check as hold).
+# - State/deadline/session/slot-release semantics are exactly R4's (the old
+#   booking IS cancelled): HELD/PAYMENT_PENDING/BOOKED only; parent/teacher
+#   before scheduled_start; linked SCHEDULED/STARTED session cancelled,
+#   resolved outcomes refuse; old slot released to AVAILABLE.
+# - Price is PRESERVED from the old booking (reschedule changes the time,
+#   not the agreed price). teacher_subject/window/mode come from the new
+#   slot's tuple; the new booking starts as HELD with the standard hold
+#   expiry — payment moves through the normal initiate flow. (A payment
+#   "transfer" mechanism does not exist in the schema — payments are
+#   booking-bound — so refund eligibility on the old payment is the
+#   contract's stated money consequence.)
+# - Refund: same helper as R4 (reason_code 'RESCHEDULED' on this path).
+# - Events (SM §11.1: reschedule emits "BOOKING_CANCELLED + new booking
+#   events"): BOOKING_CANCELLED on the old booking with
+#   rescheduled_to_booking_id metadata + BOOKING_CREATED/BOOKING_HELD on the
+#   new one with rescheduled_from_booking_id metadata. There is no
+#   BOOKING_RESCHEDULED value in the event_type enum (migrations are frozen).
+# - Notifications: parent + teacher "Booking rescheduled" (event_type NULL —
+#   enum has no reschedule value; copy is the approved-style default).
+# ---------------------------------------------------------------------------
+def reschedule_booking(user_id: str, roles: list[str], booking_id: str, data: dict,
+                       idempotency_key: str | None = None, request_id: str | None = None) -> dict:
+    import json
+    reason = (data.get("reason") or "").strip()
+    if len(reason) < 3:
+        raise ApiError("VALIDATION_ERROR", "reason is required (at least 3 characters).", 400)
+    new_slot_id = (data.get("new_availability_slot_id") or "").strip()
+    if not new_slot_id:
+        raise ApiError("VALIDATION_ERROR", "new_availability_slot_id is required.", 400)
+    requested_refund = bool(data.get("requested_refund", True))
+    is_ops = "OPS" in roles or "ADMIN" in roles
+    actor_role = "ADMIN" if "ADMIN" in roles else ("OPS" if "OPS" in roles else ("TEACHER" if "TEACHER" in roles else "PARENT"))
+    request_hash = hashlib.sha256(json.dumps({"booking_id": booking_id, "data": data or {}}, sort_keys=True, default=str).encode()).hexdigest()
+    with tx():
+        replay = _idempotency_begin("booking_reschedule", user_id, idempotency_key, request_hash, f"/api/v1/bookings/{booking_id}/reschedule")
+        if replay:
+            return replay["response_body"]
+        booking = fetchone(
+            """
+            SELECT b.id::text, b.status::text, b.scheduled_start, b.availability_slot_id::text,
+                   b.parent_id::text, b.student_id::text, b.teacher_id::text, b.teacher_subject_id::text,
+                   b.subject_id::text, b.academic_level_id::text, b.price_amount::text, b.currency, b.mode::text,
+                   pp.user_id::text AS parent_user_id, tp.user_id::text AS teacher_user_id
+            FROM edutrust.bookings b
+            JOIN edutrust.parent_profiles pp ON pp.id=b.parent_id
+            JOIN edutrust.teacher_profiles tp ON tp.id=b.teacher_id
+            WHERE b.id=%s
+            FOR UPDATE OF b
+            """,
+            [booking_id],
+        )
+        if not booking:
+            raise ApiError("RESOURCE_NOT_FOUND", "Booking not found.", 404)
+        if not is_ops and booking["parent_user_id"] != user_id and booking["teacher_user_id"] != user_id:
+            raise ApiError("FORBIDDEN", "You do not have access to this booking.", 403)
+        if booking["status"] not in ("HELD", "PAYMENT_PENDING", "BOOKED"):
+            raise ApiError("INVALID_STATE_TRANSITION", "Booking cannot be rescheduled from its current state.", 422,
+                           {"booking_status": booking["status"]})
+        if not is_ops and booking["scheduled_start"] <= timezone.now():
+            raise ApiError("CANCELLATION_DEADLINE_PASSED", "This booking can only be rescheduled by OPS/ADMIN after its start time.", 409)
+        if new_slot_id == booking["availability_slot_id"]:
+            raise ApiError("RESCHEDULE_SAME_SLOT", "new_availability_slot_id must differ from the current slot.", 400)
+        slot = fetchone(
+            "SELECT id::text, teacher_id::text, starts_at, ends_at, mode::text, status::text FROM edutrust.availability_slots WHERE id=%s FOR UPDATE",
+            [new_slot_id],
+        )
+        if not slot:
+            raise ApiError("BOOKING_SLOT_UNAVAILABLE", "The selected slot is no longer available.", 409)
+        if slot["teacher_id"] != booking["teacher_id"]:
+            raise ApiError("SLOT_TEACHER_MISMATCH", "The new slot must belong to the same teacher.", 400)
+        if slot["starts_at"] <= timezone.now():
+            raise ApiError("SLOT_IN_PAST", "The new slot must start in the future.", 400)
+        if slot["status"] != "AVAILABLE":
+            raise ApiError("BOOKING_SLOT_UNAVAILABLE", "The selected slot is no longer available.", 409)
+        session = fetchone(
+            "SELECT id::text, status::text FROM edutrust.sessions WHERE booking_id=%s ORDER BY created_at FOR UPDATE",
+            [booking_id],
+        )
+        session_cancelled_id = None
+        if session and session["status"] in ("COMPLETED", "NO_SHOW_STUDENT", "NO_SHOW_TEACHER"):
+            raise ApiError("SESSION_NOT_CANCELLABLE", "The session outcome is already resolved; use the dispute/refund flows.", 409,
+                           {"session_status": session["status"]})
+        if session and session["status"] in ("SCHEDULED", "STARTED"):
+            execute("UPDATE edutrust.sessions SET status='CANCELLED', updated_at=now() WHERE id=%s", [session["id"]])
+            session_cancelled_id = session["id"]
+        # New booking first (its id lands in the old booking's event metadata).
+        new_booking = fetchone(
+            """
+            INSERT INTO edutrust.bookings (booking_number, parent_id, student_id, teacher_id, teacher_subject_id, subject_id, academic_level_id, availability_slot_id, scheduled_start, scheduled_end, mode, price_amount, currency, status, hold_expires_at)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::edutrust.teaching_mode, %s, %s, 'HELD', now() + (%s * interval '1 second'))
+            RETURNING id::text, status::text, scheduled_start, scheduled_end, price_amount::text, currency
+            """,
+            [f"B-{uuid.uuid4().hex[:10]}", booking["parent_id"], booking["student_id"], booking["teacher_id"],
+             booking["teacher_subject_id"], booking["subject_id"], booking["academic_level_id"], new_slot_id,
+             slot["starts_at"], slot["ends_at"], slot["mode"], booking["price_amount"], booking["currency"],
+             settings.BOOKING_HOLD_DURATION_SECONDS],
+        )
+        execute(
+            """
+            UPDATE edutrust.bookings
+            SET status='CANCELLED', cancellation_reason=%s, cancelled_by_user_id=%s, cancelled_at=now(), updated_at=now()
+            WHERE id=%s
+            """,
+            [f"Rescheduled: {reason}", user_id, booking_id],
+        )
+        execute(
+            "UPDATE edutrust.availability_slots SET status='AVAILABLE', held_until=NULL, held_by_parent_id=NULL, updated_at=now() WHERE id=%s",
+            [booking["availability_slot_id"]],
+        )
+        refund_id = None
+        if requested_refund and booking["status"] == "BOOKED":
+            refund_id = _create_cancellation_refund(booking, user_id, actor_role, f"Rescheduled: {reason}", request_id, "RESCHEDULED")
+        write_event("BOOKING_CANCELLED", "booking", booking_id, actor_user_id=user_id, actor_role=actor_role,
+                    request_id=request_id,
+                    metadata={"reason": reason, "previous_status": booking["status"], "reschedule": True,
+                              "rescheduled_to_booking_id": new_booking["id"],
+                              "session_cancelled_id": session_cancelled_id, "refund_id": refund_id})
+        write_event("BOOKING_CREATED", "booking", new_booking["id"], actor_user_id=user_id, actor_role=actor_role,
+                    request_id=request_id, metadata={"rescheduled_from_booking_id": booking_id, "reschedule": True})
+        write_event("BOOKING_HELD", "booking", new_booking["id"], actor_user_id=user_id, actor_role=actor_role,
+                    request_id=request_id, metadata={"rescheduled_from_booking_id": booking_id, "reschedule": True})
+        _notify_in_app(booking["parent_user_id"], "BOOKING_RESCHEDULED", "booking", new_booking["id"])
+        _notify_in_app(booking["teacher_user_id"], "BOOKING_RESCHEDULED", "booking", new_booking["id"])
+        response = {
+            "booking": new_booking,
+            "rescheduled_from_booking_id": booking_id,
+            "session_cancelled_id": session_cancelled_id,
+            "refund_id": refund_id,
+        }
+        _idempotency_complete("booking_reschedule", user_id, idempotency_key, 200, response, "booking", new_booking["id"])
         return response
 
 
@@ -2240,6 +2400,7 @@ _IN_APP_COPY = {
     "DISPUTE_OPENED": "New dispute opened",
     "DISPUTE_RESOLVED": "Dispute resolved",
     "BOOKING_CANCELLED": "Booking cancelled",
+    "BOOKING_RESCHEDULED": "Booking rescheduled",
 }
 
 _EVENT_TYPE_ENUM_VALUES = frozenset({

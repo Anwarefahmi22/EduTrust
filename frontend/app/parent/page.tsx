@@ -35,6 +35,10 @@ export default function ParentDashboardShell() {
   const [cancelReason, setCancelReason] = useState('')
   const [cancelRefund, setCancelRefund] = useState(false)
   const [cancelResult, setCancelResult] = useState('')
+  const [rescheduleSlots, setRescheduleSlots] = useState<any[]>([])
+  const [rescheduleSlotId, setRescheduleSlotId] = useState('')
+  const [rescheduleReason, setRescheduleReason] = useState('')
+  const [rescheduleResult, setRescheduleResult] = useState('')
 
   // ---- Pay flow ----
   const [paymentId, setPaymentId] = useState('')
@@ -139,6 +143,24 @@ export default function ParentDashboardShell() {
       setCancelReason(''); setCancelRefund(false)
       await loadBookings(); await viewBooking(id)
     } catch (e: any) { setCancelResult(`Cancel rejected: ${e.message}`); addLog(`Cancel rejected: ${e.message}`) }
+  }
+  async function loadRescheduleSlots(teacherId: string) {
+    try {
+      const res: any = await apiGet(`/api/v1/teachers/${teacherId}`, token)
+      setRescheduleSlots(res.data.available_slots || [])
+      addLog(`Teacher slots for reschedule: ${(res.data.available_slots || []).length}`)
+    } catch (e: any) { addLog(`Slots load rejected: ${e.message}`) }
+  }
+  async function rescheduleBooking(id: string) {
+    try {
+      const res: any = await apiPost(`/api/v1/bookings/${id}/reschedule`,
+        { new_availability_slot_id: rescheduleSlotId, reason: rescheduleReason || 'Parent reschedule' }, token, `resch-${crypto.randomUUID()}`)
+      const newId = res.data.booking.id
+      setRescheduleResult(`Rescheduled to ${String(res.data.booking.scheduled_start).slice(0, 16)} — new booking ${newId.slice(0, 8)}… (pay the new booking; a paid old booking gets refund review)`)
+      addLog(`Booking ${id.slice(0, 8)}… rescheduled → ${newId.slice(0, 8)}…`)
+      setRescheduleSlotId(''); setRescheduleReason(''); setRescheduleSlots([])
+      await loadBookings(); await viewBooking(newId)
+    } catch (e: any) { setRescheduleResult(`Reschedule rejected: ${e.message}`); addLog(`Reschedule rejected: ${e.message}`) }
   }
 
   // ---- Payment (audit §4 parent.3) ----
@@ -326,6 +348,19 @@ export default function ParentDashboardShell() {
           <p className="muted">Free cancellation until the session start; after that only OPS/ADMIN. A requested refund on a paid booking enters the OPS review flow (R4).</p>
         </div>}
         {cancelResult && <p className="muted">{cancelResult}</p>}
+        {['HELD', 'PAYMENT_PENDING', 'BOOKED'].includes(bookingDetail.status) && <div style={{marginTop:10,borderTop:'1px dashed #ddd',paddingTop:8}}>
+          <b>Reschedule (R5)</b> — cancel this booking and create a replacement on another slot (same teacher), linked for audit. Paid bookings get refund review automatically.
+          <br/><br/>
+          <button onClick={()=>loadRescheduleSlots(bookingDetail.teacher_id)} disabled={!token}>Load teacher slots</button>{' '}
+          <select value={rescheduleSlotId} onChange={e=>setRescheduleSlotId(e.target.value)} style={{padding:8}} disabled={!rescheduleSlots.length}>
+            <option value="">new slot…</option>
+            {rescheduleSlots.map(s=><option key={s.id} value={s.id}>{String(s.starts_at).slice(0,16)} ({s.mode})</option>)}
+          </select>
+          <input placeholder="reschedule reason (min 3 chars)" value={rescheduleReason} onChange={e=>setRescheduleReason(e.target.value)} style={{width:'38%',padding:8,marginLeft:6}}/>
+          <br/><br/>
+          <button onClick={()=>rescheduleBooking(bookingDetail.id)} disabled={!rescheduleSlotId || rescheduleReason.trim().length < 3}>Reschedule booking</button>
+        </div>}
+        {rescheduleResult && <p className="muted">{rescheduleResult}</p>}
       </div>}
     </section>
 

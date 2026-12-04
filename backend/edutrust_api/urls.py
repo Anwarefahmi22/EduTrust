@@ -35,6 +35,7 @@ urlpatterns = [
     path("bookings/hold", views.bookings_hold),
     path("bookings/<uuid:booking_id>/confirm", views.bookings_confirm),
     path("bookings/<uuid:booking_id>/cancel", views.bookings_cancel),  # R4
+    path("bookings/<uuid:booking_id>/reschedule", views.bookings_reschedule),  # R5
     path("bookings", views.bookings_list),
     path("bookings/<uuid:booking_id>", views.bookings_detail),
 

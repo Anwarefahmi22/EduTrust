@@ -250,6 +250,19 @@ export default function AdminDashboardShell() {
       await loadBookingMonitoring()
     } catch (e: any) { addLog(`Cancel rejected: ${e.message}`) }
   }
+  // R5 — OPS/ADMIN operational reschedule (cancel + linked new booking).
+  async function rescheduleBookingA(id: string) {
+    const slot = window.prompt('New slot id (same teacher, future AVAILABLE slot):')
+    if (!slot || !slot.trim()) return
+    const reason = window.prompt('Reschedule reason (min 3 characters):', 'Operational reschedule')
+    if (!reason || reason.trim().length < 3) return
+    try {
+      const res: any = await apiPost(`/api/v1/bookings/${id}/reschedule`,
+        { new_availability_slot_id: slot.trim(), reason: reason.trim() }, token, `resch-${crypto.randomUUID()}`)
+      addLog(`Booking ${id.slice(0, 8)}… rescheduled → ${res.data.booking.id.slice(0, 8)}… (OPS override)`)
+      await loadBookingMonitoring()
+    } catch (e: any) { addLog(`Reschedule rejected: ${e.message}`) }
+  }
   // A-50 Payment Monitoring: payments table + provider/status filters +
   // refund/reconciliation indicators. Raw provider payload hidden by default.
   async function loadPaymentMonitoring() {
@@ -521,7 +534,8 @@ export default function AdminDashboardShell() {
           <td>{badgeFor(b.session_status)}</td>
           <td>{b.dispute_id ? badgeFor(b.dispute_status) : <span className="muted">—</span>}</td>
           <td>{b.payment_id && <a href="#" onClick={(e) => { e.preventDefault(); openPaymentDetail(b.payment_id, b.booking_number || b.id) }}>detail</a>}</td>
-          <td>{['HELD', 'PAYMENT_PENDING', 'BOOKED'].includes(b.status) && <a href="#" onClick={(e) => { e.preventDefault(); cancelBookingA(b.id) }}>cancel</a>}</td>
+          <td>{['HELD', 'PAYMENT_PENDING', 'BOOKED'].includes(b.status) && <a href="#" onClick={(e) => { e.preventDefault(); cancelBookingA(b.id) }}>cancel</a>}
+            {['HELD', 'PAYMENT_PENDING', 'BOOKED'].includes(b.status) && <> · <a href="#" onClick={(e) => { e.preventDefault(); rescheduleBookingA(b.id) }}>reschedule</a></>}</td>
         </tr>)}</tbody>
       </table></div>}
       <p className="muted">List read is audited (ADMIN_ACTION + ADMIN_ACCESS). The payment detail drilldown is the sensitive, audited read — raw provider payload is never exposed.</p>

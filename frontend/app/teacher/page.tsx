@@ -235,6 +235,18 @@ export default function TeacherDashboardShell() {
       await loadBookingsRows()
     } catch (e: any) { addLog(`Cancel rejected: ${e.message}`) }
   }
+  async function rescheduleBookingT(id: string) {
+    const slot = window.prompt('New slot id (same teacher, future AVAILABLE slot):')
+    if (!slot || !slot.trim()) return
+    const reason = window.prompt('Reschedule reason (min 3 characters):', 'Teacher conflict')
+    if (!reason || reason.trim().length < 3) return
+    try {
+      const res: any = await apiPost(`/api/v1/bookings/${id}/reschedule`,
+        { new_availability_slot_id: slot.trim(), reason: reason.trim() }, token, `resch-${crypto.randomUUID()}`)
+      addLog(`Booking ${id.slice(0, 8)}… rescheduled → ${res.data.booking.id.slice(0, 8)}…`)
+      await loadBookingsRows()
+    } catch (e: any) { addLog(`Reschedule rejected: ${e.message}`) }
+  }
   async function loadSessionsRows() {
     const res: any = await apiGet('/api/v1/sessions', token)
     setSessionsRows(res.data || [])
@@ -335,7 +347,8 @@ export default function TeacherDashboardShell() {
             <td style={{padding:6}}>{b.id.slice(0,8)}…</td><td style={{padding:6}}>{b.status}</td>
             <td style={{padding:6}}>{b.student_display_name}</td><td style={{padding:6}}>{String(b.scheduled_start).slice(0,16)}</td>
             <td style={{padding:6}}>{b.price_amount} {b.currency}</td>
-            <td style={{padding:6}}>{['HELD','PAYMENT_PENDING','BOOKED'].includes(b.status) && <button onClick={()=>cancelBookingT(b.id)}>cancel</button>}</td>
+            <td style={{padding:6}}>{['HELD','PAYMENT_PENDING','BOOKED'].includes(b.status) && <button onClick={()=>cancelBookingT(b.id)}>cancel</button>}{' '}
+              {['HELD','PAYMENT_PENDING','BOOKED'].includes(b.status) && <button onClick={()=>rescheduleBookingT(b.id)}>reschedule</button>}</td>
           </tr>)}</tbody>
         </table>}
         {sessionsRows.length > 0 && <table style={{width:'100%',marginTop:10,borderCollapse:'collapse'}}>
