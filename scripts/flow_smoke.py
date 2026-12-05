@@ -466,6 +466,44 @@ def flow_ops(out: dict) -> None:
     status, body = http("POST", api("/internal/notifications/send-pending"), {}, token=admin, idempotency_key=key("notif"))
     check(status == 200, "notification dispatch worker runs", str(body)[:140])
 
+    # ---- R21 scheduler surface
+    status, body = http("GET", api("/admin/jobs"), token=admin)
+    jobs = (body.get("data") or {}).get("jobs") or []
+    check(status == 200, "scheduler status readable (/admin/jobs)", str(body)[:140])
+    check(len(jobs) == 8, f"scheduler seeds all eight jobs (found {len(jobs)})")
+    heartbeat = (body.get("data") or {}).get("heartbeat") or {}
+    check("stale" in heartbeat and "paused" in heartbeat,
+          "scheduler heartbeat exposes stale + paused sets")
+
+    # manual run goes through the scheduler (shared code path, advisory lock)
+    status, body = http("POST", api("/admin/jobs/recalc-trust-metrics/run"), {},
+                       token=admin, idempotency_key=key("sched-run"))
+    run = body.get("data") or {}
+    check(status == 200 and run.get("status") in ("SUCCESS", "SKIPPED"),
+          "scheduler accepts a manual run", str(body)[:140])
+
+    # enabling a job is audited and reflected in the read model
+    status, body = http("PATCH", api("/admin/jobs/cleanup"), {"is_enabled": True},
+                        token=admin, idempotency_key=key("sched-enable"))
+    check(status == 200, "scheduler job can be enabled", str(body)[:140])
+    status, body = http("GET", api("/admin/jobs"), token=admin)
+    cleanup = next((j for j in (body.get("data") or {}).get("jobs", [])
+                    if j["job_key"] == "cleanup"), {})
+    check(cleanup.get("is_enabled") is True, "enablement is visible in the status read")
+    status, body = http("PATCH", api("/admin/jobs/cleanup"), {"is_enabled": False},
+                        token=admin, idempotency_key=key("sched-disable"))
+    check(status == 200, "scheduler job can be disabled again", str(body)[:140])
+
+    # a sub-minute cadence is rejected (runaway guard)
+    status, body = http("PATCH", api("/admin/jobs/cleanup"), {"interval_seconds": 5},
+                        token=admin, idempotency_key=key("sched-bad"))
+    check(status == 400, "sub-60s cadence is rejected", str(body)[:140])
+
+    status, body = http("GET", api("/admin/jobs"), token=admin)
+    runs = (body.get("data") or {}).get("recent_runs") or []
+    check(any(r.get("job_key") == "recalc-trust-metrics" for r in runs),
+          "manual run is recorded in the job history")
+
 
 # ---------------------------------------------------------------------------
 # 8. UI-round gap closure (audit + rendered-route assertions)
@@ -480,6 +518,7 @@ CONSOLE_API_PATHS = [
     "/admin/bookings", "/admin/payments", "/admin/refunds", "/admin/disputes",
     "/admin/reviews", "/admin/users", "/admin/payouts", "/admin/ledger/transactions",
     "/admin/teachers/", "/internal/jobs/", "/internal/notifications",
+    "/admin/jobs",
 ]
 
 

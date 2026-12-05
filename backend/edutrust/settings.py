@@ -50,6 +50,19 @@ REAL_PAYMENT_ENABLED = os.getenv("REAL_PAYMENT_ENABLED", "false").lower() == "tr
 REAL_PAYOUT_ENABLED = os.getenv("REAL_PAYOUT_ENABLED", "false").lower() == "true"
 BOOKING_HOLD_DURATION_SECONDS = int(os.getenv("BOOKING_HOLD_DURATION_SECONDS", "600"))
 
+# ---------------------------------------------------------------------------
+# R21 task scheduler
+# ---------------------------------------------------------------------------
+# SCHEDULER_ENABLED mirrors "is a `manage.py run_scheduler` process deployed".
+# It is read by the admin Jobs view and by the readiness gate; the runner itself
+# does not consult it (if the process is running, the operator meant it).
+SCHEDULER_ENABLED = os.getenv("SCHEDULER_ENABLED", "false").lower() == "true"
+SCHEDULER_POLL_SECONDS = int(os.getenv("SCHEDULER_POLL_SECONDS", "20"))
+# A job is reported stale once now - last_run_at exceeds this multiple of its
+# own interval. 2x tolerates one missed tick (a long running predecessor, a
+# deploy) without crying wolf, while still catching a dead scheduler.
+SCHEDULER_STALE_MULTIPLIER = float(os.getenv("SCHEDULER_STALE_MULTIPLIER", "2"))
+
 # The sandbox live preview exposes each port at https://{port}-{sandboxId}.e2b.app.
 # The wildcard keeps the backend's own preview origin accepted (the frontend
 # proxies /api to the backend in-sandbox, so this is not required for the
