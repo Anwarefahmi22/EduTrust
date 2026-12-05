@@ -1,7 +1,18 @@
 'use client'
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import { apiGet, apiPatch, apiPost } from '../../lib/api'
-import { demoPassword, login as apiLogin, money, refundLabel, shortId, useActivity, useSessionToken, when } from '../../lib/ui'
+import {
+  attachSession,
+  demoPassword,
+  endSession,
+  login as apiLogin,
+  money,
+  refundLabel,
+  shortId,
+  useActivity,
+  useSessionToken,
+  when,
+} from '../../lib/ui'
 
 // ---------------------------------------------------------------------------
 // Admin / OPS console (UI round).
@@ -129,14 +140,17 @@ export default function AdminConsole() {
   async function signIn() {
     setAuthBusy(true); setAuthError('')
     try {
-      const { token: tk, roles: rs } = await apiLogin(identifier.trim(), password)
-      setToken(tk); setRoles(rs || []); push('Signed in')
+      const { token: tk, refreshToken, roles: rs } = await apiLogin(identifier.trim(), password)
+      setToken(tk); setRoles(rs || [])
+      attachSession(refreshToken, setToken, () => { setToken(''); setRoles([]) })
+      push('Signed in')
     } catch (e: any) {
       setAuthError(e.message)
     } finally { setAuthBusy(false) }
   }
 
-  function signOut() {
+  async function signOut() {
+    await endSession(token)
     setToken(''); setRoles([])
     setBmRows([]); setPmRows([]); setPendingTeachers([]); setRefunds([]); setAdminDisputes([]); setPayouts([])
     setSessionRows([]); setLedgerRows([]); setUmRows([]); setSecurityRows([]); setEventRows([])
