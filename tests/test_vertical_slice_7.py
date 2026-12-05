@@ -37,6 +37,23 @@ def submit(client, token, vtype="IDENTITY", metadata=None, documents=None, idem=
     return post_json(client, "/api/v1/teachers/verifications", body, token, idem=idem or f"verif-{uuid.uuid4()}")
 
 
+# Readiness §3.4: documents must be really uploaded before a submission can
+# reference them, so these tests upload first and pass the returned token.
+PNG_1PX = bytes.fromhex(
+    "89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c489"
+    "0000000a49444154789c63000100000500010d0a2db40000000049454e44ae426082"
+)
+
+
+def upload(client, token, document_type="NATIONAL_ID", content=PNG_1PX):
+    res = client.post(
+        f"/api/v1/teachers/verifications/documents?document_type={document_type}",
+        data=content, content_type="image/png", HTTP_AUTHORIZATION=f"Bearer {token}",
+    )
+    assert res.status_code == 201, res.content
+    return res.json()["data"]["upload_token"]
+
+
 def profile_status(teacher_profile_id: str) -> str:
     with connection.cursor() as cur:
         cur.execute("SELECT verification_status::text FROM edutrust.teacher_profiles WHERE id=%s", [teacher_profile_id])
@@ -49,7 +66,7 @@ def profile_status(teacher_profile_id: str) -> str:
 
 def test_verification_submission_identity():
     client, token, tid = teacher_with_token()
-    docs = [{"document_type": "national_id", "upload_token": "dev-upload-1"}]
+    docs = [{"document_type": "NATIONAL_ID", "upload_token": upload(client, token, "NATIONAL_ID")}]
     res = submit(client, token, "IDENTITY", metadata={"issuer": "test"}, documents=docs)
     assert res.status_code == 201, res.content
     data = res.json()["data"]
@@ -59,8 +76,12 @@ def test_verification_submission_identity():
     assert profile_status(tid) == "SUBMITTED"
     docs = data["verification"]["documents"]
     assert len(docs) == 1
-    assert docs[0]["document_type"] == "national_id"
-    assert docs[0]["storage_key"].startswith("dev-synthetic-")
+    assert docs[0]["document_type"] == "NATIONAL_ID"
+    # Readiness §3.4: the file is really stored, and the storage layout stays
+    # server-side — the client addresses it by id + signed URL, never by key.
+    assert "storage_key" not in docs[0]
+    assert docs[0]["file_mime_type"] == "image/png"
+    assert docs[0]["file_size_bytes"] == len(PNG_1PX)
     with connection.cursor() as cur:
         cur.execute("SELECT count(*) FROM edutrust.event_ledger WHERE event_type='TEACHER_VERIFICATION_SUBMITTED' AND entity_id=%s", [data["verification"]["id"]])
         assert cur.fetchone()[0] == 1
@@ -69,13 +90,14 @@ def test_verification_submission_identity():
 def test_verification_submission_qualification_metadata():
     client, token, tid = teacher_with_token()
     res = submit(client, token, "QUALIFICATION", metadata={"institution": "University of Algiers", "graduation_year": 2018},
-                 documents=[{"document_type": "degree_certificate", "upload_token": "dev-upload-2"}])
+                 documents=[{"document_type": "DEGREE_CERTIFICATE",
+                             "upload_token": upload(client, token, "DEGREE_CERTIFICATE")}])
     assert res.status_code == 201, res.content
     v = res.json()["data"]["verification"]
     assert v["metadata"]["institution"] == "University of Algiers"
     assert v["metadata"]["graduation_year"] == 2018
-    # No content fields exist on documents (metadata-only, V6)
-    assert "content" not in v["documents"][0] and "url" not in v["documents"][0]
+    # Documents are described, never inlined: no bytes and no storage key.
+    assert "content" not in v["documents"][0] and "storage_key" not in v["documents"][0]
     assert profile_status(tid) == "SUBMITTED"
 
 
@@ -210,7 +232,8 @@ def test_resubmission_after_rejection_allowed():
     v1 = submit(client, token, "IDENTITY").json()["data"]["verification"]["id"]
     assert post_json(client, f"/api/v1/admin/teachers/{tid}/reject", {"verification_id": v1, "rejection_reason": "blurry"}, otok).status_code == 200
     assert profile_status(tid) == "REJECTED"
-    v2 = submit(client, token, "IDENTITY", documents=[{"document_type": "national_id", "upload_token": "dev-again"}])
+    v2 = submit(client, token, "IDENTITY",
+                documents=[{"document_type": "NATIONAL_ID", "upload_token": upload(client, token)}])
     assert v2.status_code == 201
     assert profile_status(tid) == "SUBMITTED"
     assert post_json(client, f"/api/v1/admin/teachers/{tid}/verify", {"verification_id": v2.json()["data"]["verification"]["id"]}, otok).status_code == 200
@@ -249,13 +272,17 @@ def test_admin_authorization_matrix():
 
 def test_admin_views_audited_metadata_only():
     client, token, tid = teacher_with_token()
-    vid = submit(client, token, "IDENTITY", documents=[{"document_type": "national_id", "upload_token": "dev-audit"}]).json()["data"]["verification"]["id"]
+    vid = submit(client, token, "IDENTITY",
+                 documents=[{"document_type": "NATIONAL_ID", "upload_token": upload(client, token)}]).json()["data"]["verification"]["id"]
     atok = admin_login(client)
     detail = get_json(client, f"/api/v1/admin/teachers/{tid}/verifications", atok)
     assert detail.status_code == 200
     v = [x for x in detail.json()["data"]["verifications"] if x["id"] == vid][0]
-    assert v["documents"][0]["storage_key"].startswith("dev-synthetic-")
-    assert "url" not in v["documents"][0] and "content" not in v["documents"][0]
+    # the verification detail never exposes the storage key or the bytes; an
+    # operator gets a signed URL from /admin/teachers/:id/documents instead
+    assert "storage_key" not in v["documents"][0]
+    assert "content" not in v["documents"][0]
+    assert "url" not in v["documents"][0]
     with connection.cursor() as cur:
         cur.execute("SELECT count(*) FROM edutrust.event_ledger WHERE event_type='ADMIN_ACTION' AND entity_type='teacher_verification' AND metadata->>'action' IN ('READ_VERIFICATION_DETAIL','READ_PENDING_VERIFICATIONS')")
         assert cur.fetchone()[0] >= 1

@@ -123,3 +123,28 @@ export async function apiPost<T>(path: string, data: unknown, token?: string, id
 export async function apiPatch<T>(path: string, data: unknown, token?: string): Promise<T> {
   return apiRequest<T>(path, { method: 'PATCH', body: JSON.stringify(data), token })
 }
+
+/**
+ * Raw-bytes upload (verification documents).
+ *
+ * `apiRequest` always sets `Content-Type: application/json` and serialises the
+ * body, which would corrupt a binary file, so this sends the File as-is. The
+ * API sniffs the real type from the bytes anyway — the header is a hint.
+ */
+export async function apiUpload<T>(path: string, file: File, token: string): Promise<T> {
+  const res = await fetch(`${API_BASE_URL}${path}`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': file.type || 'application/octet-stream',
+      Authorization: `Bearer ${token}`,
+    },
+    body: file,
+    cache: 'no-store',
+  })
+  const body = await res.json().catch(() => ({}))
+  if (!res.ok) {
+    const err = body as ApiError
+    throw new Error(err.error?.message || `Upload failed: ${res.status}`)
+  }
+  return body as T
+}

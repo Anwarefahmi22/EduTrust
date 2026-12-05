@@ -20,6 +20,7 @@ MIGRATIONS = [
     "database/migrations/005_edutrust_schema_patch_v1_4.sql",
     "database/migrations/006_edutrust_schema_patch_v1_5.sql",
     "database/migrations/007_edutrust_schema_patch_v1_6.sql",
+    "database/migrations/008_edutrust_schema_patch_v1_7.sql",
 ]
 
 

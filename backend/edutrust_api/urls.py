@@ -98,8 +98,12 @@ urlpatterns = [
 
     # Vertical Slice 7: teacher verification
     path("teachers/verifications", views.teacher_verifications),
+    # Readiness §3.4: real document upload + signed-URL access
+    path("teachers/verifications/documents", views.teacher_document_upload),
+    path("documents/<uuid:document_id>/content", views.document_content),
     path("admin/teachers/pending-verification", views.admin_teachers_pending_verification),
     path("admin/teachers/<uuid:teacher_id>/verifications", views.admin_teacher_verifications),
+    path("admin/teachers/<uuid:teacher_id>/documents", views.admin_teacher_documents),
     path("admin/teachers/<uuid:teacher_id>/verify", views.admin_teacher_verify),
     path("admin/teachers/<uuid:teacher_id>/reject", views.admin_teacher_reject),
 
