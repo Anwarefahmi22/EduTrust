@@ -95,6 +95,23 @@ export async function apiRequest<T>(path: string, options: RequestInit & { token
   return body as T
 }
 
+/**
+ * Server-side (React Server Component) read. `apiGet` uses a relative URL so the
+ * browser stays same-origin behind the Next rewrite; Node has no origin, so the
+ * landing page needs an absolute internal base. Order: API_INTERNAL_BASE_URL →
+ * BACKEND_PROXY_TARGET (the rewrite target) → localhost:8000.
+ */
+export async function serverApiGet<T>(path: string): Promise<T> {
+  const base =
+    process.env.API_INTERNAL_BASE_URL ||
+    process.env.BACKEND_PROXY_TARGET ||
+    'http://127.0.0.1:8000'
+  const res = await fetch(`${base}${path}`, { cache: 'no-store' })
+  const body = await res.json().catch(() => ({}))
+  if (!res.ok) throw new Error(`API request failed: ${res.status}`)
+  return body as T
+}
+
 export async function apiGet<T>(path: string, token?: string): Promise<T> {
   return apiRequest<T>(path, { method: 'GET', token })
 }
