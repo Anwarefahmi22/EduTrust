@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 from urllib.parse import urlparse
 from dotenv import load_dotenv
+from django.core.exceptions import ImproperlyConfigured
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 PROJECT_ROOT = BASE_DIR.parent
@@ -13,6 +14,34 @@ APP_ENV = os.getenv("APP_ENV", "development")
 DEBUG = os.getenv("DEBUG", "false").lower() == "true"
 SECRET_KEY = os.getenv("SECRET_KEY", "dev-only-unsafe-secret")
 JWT_SECRET = os.getenv("JWT_SECRET", "dev-only-unsafe-jwt-secret")
+
+# ---------------------------------------------------------------------------
+# Production safety (post-merge verification finding D1): the DEV defaults above
+# are published in .env.example, so a deployment that simply sets
+# APP_ENV=production without real secrets would sign every JWT with a
+# world-readable key. Fail fast on the deterministic dev values instead —
+# empty, missing or weak values are equally rejected.
+# ---------------------------------------------------------------------------
+_DEV_SECRET_KEYS = {"dev-only-unsafe-secret", "dev-only-django-secret-change-me", "dev-test-secret"}
+_DEV_JWT_SECRETS = {
+    "dev-only-unsafe-jwt-secret",
+    "dev-only-jwt-secret-change-me",
+    "dev-test-jwt-secret-with-at-least-32-bytes",
+}
+IS_DEPLOYED = APP_ENV.lower() not in ("development", "dev", "test", "local", "ci")
+
+if IS_DEPLOYED:
+    _problems = []
+    if not SECRET_KEY or SECRET_KEY in _DEV_SECRET_KEYS or len(SECRET_KEY) < 32:
+        _problems.append("SECRET_KEY must be set to a non-default value of at least 32 characters")
+    if not JWT_SECRET or JWT_SECRET in _DEV_JWT_SECRETS or len(JWT_SECRET) < 32:
+        _problems.append("JWT_SECRET must be set to a non-default value of at least 32 characters")
+    if _problems:
+        raise ImproperlyConfigured(
+            "Refusing to start with APP_ENV=" + APP_ENV + ": " + "; ".join(_problems) + ". "
+            "Generate values with `python -c \"import secrets; print(secrets.token_urlsafe(48))\"`."
+        )
+
 JWT_ACCESS_TTL_SECONDS = int(os.getenv("JWT_ACCESS_TTL_SECONDS", "900"))
 REFRESH_TOKEN_TTL_DAYS = int(os.getenv("REFRESH_TOKEN_TTL_DAYS", "30"))
 LOG_LEVEL = os.getenv("LOG_LEVEL", "INFO")
@@ -91,3 +120,14 @@ SECURE_CONTENT_TYPE_NOSNIFF = True
 SECURE_REFERRER_POLICY = "same-origin"
 SESSION_COOKIE_HTTPONLY = True
 CSRF_COOKIE_HTTPONLY = True
+
+# Transport hardening, enabled once the app is actually deployed. Kept off in
+# DEV so the local http:// preview keeps working. Overridable for setups that
+# terminate TLS at a proxy that already redirects (SECURE_SSL_REDIRECT=false).
+SECURE_SSL_REDIRECT = os.getenv("SECURE_SSL_REDIRECT", "true" if IS_DEPLOYED else "false").lower() == "true"
+SECURE_HSTS_SECONDS = int(os.getenv("SECURE_HSTS_SECONDS", "31536000" if IS_DEPLOYED else "0"))
+SECURE_HSTS_INCLUDE_SUBDOMAINS = IS_DEPLOYED
+SECURE_HSTS_PRELOAD = IS_DEPLOYED
+SECURE_PROXY_SSL_HEADER = ("HTTP_X_FORWARDED_PROTO", "https")
+SESSION_COOKIE_SECURE = IS_DEPLOYED
+CSRF_COOKIE_SECURE = IS_DEPLOYED

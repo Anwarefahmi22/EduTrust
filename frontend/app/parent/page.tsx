@@ -5,7 +5,9 @@ import { apiGet, apiPatch, apiPost } from '../../lib/api'
 import {
   NOTIFICATION_ICON,
   VERIFIED_STATUSES,
+  attachSession,
   demoPassword,
+  endSession,
   login as apiLogin,
   money,
   refundLabel,
@@ -213,8 +215,9 @@ export default function ParentConsole() {
   async function loginExisting() {
     setAuthBusy(true); setAuthError('')
     try {
-      const { token: tk } = await apiLogin(email.trim() || 'parent-dev@example.com', password)
+      const { token: tk, refreshToken } = await apiLogin(email.trim() || 'parent-dev@example.com', password)
       setToken(tk)
+      attachSession(refreshToken, setToken, () => setToken(''))
       push('Signed in')
     } catch (e: any) {
       setAuthError(e.message)
@@ -228,8 +231,9 @@ export default function ParentConsole() {
     const nextEmail = email.trim() || `parent-${Date.now()}@example.com`
     setEmail(nextEmail)
     try {
-      const { token: tk } = await registerAndLogin('PARENT', nextEmail, 'Parent User')
+      const { token: tk, refreshToken } = await registerAndLogin('PARENT', nextEmail, 'Parent User')
       setToken(tk)
+      attachSession(refreshToken, setToken, () => setToken(''))
       push('Demo parent account created and signed in')
     } catch (e: any) {
       setAuthError(e.message)
@@ -238,7 +242,10 @@ export default function ParentConsole() {
     }
   }
 
-  function signOut() {
+  async function signOut() {
+    // Revoke the session server-side before dropping local state (the console
+    // used to leave a live refresh token behind on "Sign out").
+    await endSession(token)
     setToken('')
     setProfile(null); setDashboard(null); setBookings([]); setSessions([]); setNotifications([])
     push('Signed out')

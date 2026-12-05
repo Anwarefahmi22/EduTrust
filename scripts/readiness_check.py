@@ -1,0 +1,205 @@
+#!/usr/bin/env python3
+"""EduTrust — production readiness check.
+
+Verifies a *deployed* EduTrust instance, as opposed to `flow_smoke.py` which
+drives the DEV business flows. Two layers:
+
+1. **Configuration** (in-process, no network): refuses to report ready when the
+   deployment runs with DEV secrets, mock providers or TLS hardening off.
+2. **Live checks** (HTTP): liveness/readiness of the API, the four frontend
+   routes, the same-origin `/api` proxy, security headers, and the admin seed
+   state.
+
+Usage:
+    # live checks only, against a running instance
+    python3 scripts/readiness_check.py --api http://localhost:8000 --web http://localhost:3000
+
+    # configuration + live checks, inside a deployment (needs the backend env)
+    APP_ENV=production ... PYTHONPATH=backend/ python3 scripts/readiness_check.py --config
+
+Exit code 0 = ready, 1 = blocking problems, 2 = ready with warnings.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+import urllib.error
+import urllib.request
+
+BLOCK: list[str] = []
+WARN: list[str] = []
+OK: list[str] = []
+
+
+def ok(msg: str) -> None:
+    OK.append(msg)
+    print(f"  PASS  {msg}")
+
+
+def block(msg: str) -> None:
+    BLOCK.append(msg)
+    print(f"  BLOCK {msg}")
+
+
+def warn(msg: str) -> None:
+    WARN.append(msg)
+    print(f"  WARN  {msg}")
+
+
+def http(method: str, url: str, body: dict | None = None, token: str | None = None):
+    data = None if body is None else json.dumps(body).encode()
+    req = urllib.request.Request(url, data=data, method=method)
+    req.add_header("Content-Type", "application/json")
+    if token:
+        req.add_header("Authorization", f"Bearer {token}")
+    try:
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            return resp.status, dict(resp.headers), resp.read().decode("utf-8", "replace")
+    except urllib.error.HTTPError as exc:
+        return exc.code, dict(exc.headers), exc.read().decode("utf-8", "replace")
+    except Exception as exc:  # noqa: BLE001 - diagnostics tool
+        return 0, {}, str(exc)
+
+
+# ---------------------------------------------------------------------------
+# 1. configuration
+# ---------------------------------------------------------------------------
+def check_config() -> None:
+    print("\n[config] runtime settings")
+    sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "backend"))
+    os.environ.setdefault("DJANGO_SETTINGS_MODULE", "edutrust.settings")
+    try:
+        import django
+
+        django.setup()
+        from django.conf import settings
+    except Exception as exc:  # noqa: BLE001
+        block(f"settings could not load: {exc}")
+        return
+
+    deployed = getattr(settings, "IS_DEPLOYED", False)
+    print(f"        APP_ENV={settings.APP_ENV} DEBUG={settings.DEBUG} deployed={deployed}")
+
+    if not deployed:
+        warn("APP_ENV is a development value — this is a DEV instance, not a production deployment")
+        warn("DEV defaults allow mocked payments: no real money moves")
+    if settings.DEBUG:
+        block("DEBUG=true exposes tracebacks and settings on error pages")
+    if getattr(settings, "MOCK_PAYMENT_PROVIDER_ENABLED", False):
+        block("MOCK_PAYMENT_PROVIDER_ENABLED=true — /mock/* can confirm payments without a provider")
+    if not getattr(settings, "REAL_PAYMENT_ENABLED", False):
+        block("REAL_PAYMENT_ENABLED=false — no real payment provider is wired; bookings cannot be paid for real")
+    if not getattr(settings, "REAL_PAYOUT_ENABLED", False):
+        warn("REAL_PAYOUT_ENABLED=false — teacher payouts are manual/mock only")
+    if not getattr(settings, "SECURE_SSL_REDIRECT", False):
+        warn("SECURE_SSL_REDIRECT is off (only acceptable behind a redirecting proxy)")
+    if not getattr(settings, "SECURE_HSTS_SECONDS", 0):
+        warn("HSTS is off — set SECURE_HSTS_SECONDS once https is verified end-to-end")
+    if "*" in getattr(settings, "ALLOWED_HOSTS", []):
+        block("ALLOWED_HOSTS contains '*' — set the real hostnames")
+    if "localhost" in getattr(settings, "ALLOWED_HOSTS", []) and deployed:
+        warn("ALLOWED_HOSTS still lists localhost in a deployed environment")
+
+
+# ---------------------------------------------------------------------------
+# 2. live instance
+# ---------------------------------------------------------------------------
+def check_api(api: str) -> None:
+    print(f"\n[api] {api}")
+    status, headers, body = http("GET", f"{api}/api/v1/taxonomy")
+    if status == 200:
+        ok("API responds 200 on a public endpoint (/api/v1/taxonomy)")
+    else:
+        block(f"API not serving public reads (HTTP {status}) — {body[:160]}")
+        return
+    try:
+        data = json.loads(body)["data"]
+        subjects, levels = len(data.get("subjects", [])), len(data.get("academic_levels", []))
+        if subjects and levels:
+            ok(f"taxonomy is seeded ({subjects} subjects, {levels} levels)")
+        else:
+            block("taxonomy is EMPTY — search filters in the UI cannot work (seed subjects + academic levels)")
+    except Exception:  # noqa: BLE001
+        block("taxonomy response is not the expected envelope")
+
+    status, _, _ = http("GET", f"{api}/api/v1/teachers/search")
+    ok(f"public teacher search responds (HTTP {status})") if status == 200 else block(f"teacher search HTTP {status}")
+
+    # security headers on API responses
+    h = {k.lower(): v for k, v in headers.items()}
+    if "strict-transport-security" in h:
+        ok("API sends HSTS")
+    else:
+        warn("API sends no HSTS header (expected when TLS is terminated upstream)")
+
+    # admin seed state: does a platform account exist?
+    status, _, body = http("POST", f"{api}/api/v1/auth/login",
+                           {"identifier": "readiness-probe@invalid", "password": "x" * 20})
+    if status in (400, 401):
+        ok("login endpoint enforces credentials (probe rejected)")
+    else:
+        warn(f"unexpected login probe status {status}")
+    print("        note: account existence is verified by the deployer running")
+    print("        `manage.py create_platform_admin` — there is no public admin sign-up.")
+
+
+def check_web(web: str) -> None:
+    print(f"\n[web] {web}")
+    for route in ("/", "/parent", "/teacher", "/admin"):
+        status, headers, body = http("GET", f"{web}{route}")
+        if status == 200 and len(body) > 500:
+            ok(f"{route} renders (HTTP 200, {len(body)} bytes)")
+        else:
+            block(f"{route} failed (HTTP {status})")
+        h = {k.lower(): v for k, v in headers.items()}
+        if "x-frame-options" not in h and "content-security-policy" not in h:
+            warn(f"{route} sends no X-Frame-Options/CSP (Next defaults; check the proxy)")
+
+    status, _, body = http("GET", f"{web}/api/v1/taxonomy")
+    if status == 200:
+        ok("same-origin /api proxy works (browser never calls the backend host directly)")
+    else:
+        block(f"same-origin /api proxy failed (HTTP {status}) — the consoles cannot reach the API")
+
+    status, _, body = http("GET", f"{web}/")
+    if status == 200:
+        if "Live catalogue" in body:
+            ok("landing page server-fetches the live catalogue")
+        else:
+            warn("landing page served its offline fallback (check API_INTERNAL_BASE_URL / BACKEND_PROXY_TARGET)")
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="EduTrust production readiness check")
+    parser.add_argument("--api", default=os.getenv("READINESS_API", "http://localhost:8000"))
+    parser.add_argument("--web", default=os.getenv("READINESS_WEB", "http://localhost:3000"))
+    parser.add_argument("--config", action="store_true", help="also evaluate runtime settings in-process")
+    parser.add_argument("--skip-live", action="store_true", help="configuration checks only")
+    args = parser.parse_args()
+
+    print("EduTrust readiness check")
+    if args.config:
+        check_config()
+    if not args.skip_live:
+        check_api(args.api.rstrip("/"))
+        check_web(args.web.rstrip("/"))
+
+    print(f"\n{len(OK)} pass, {len(WARN)} warn, {len(BLOCK)} block")
+    if BLOCK:
+        print("READINESS=BLOCKED")
+        for b in BLOCK:
+            print(f"  - {b}")
+        return 1
+    if WARN:
+        print("READINESS=READY_WITH_WARNINGS")
+        for w in WARN:
+            print(f"  - {w}")
+        return 2
+    print("READINESS=READY")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

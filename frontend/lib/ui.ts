@@ -6,7 +6,7 @@
 // sessionStorage so it survives an in-tab navigation or reload, and exposes the
 // small demo helpers the consoles use to bootstrap a role account.
 import { useCallback, useEffect, useState } from 'react'
-import { apiPost } from './api'
+import { apiPost, clearSessionAuth, registerSessionAuth } from './api'
 
 export function demoPassword() {
   return 'StrongPassword123!'
@@ -82,12 +82,53 @@ export async function registerAndLogin(role: 'PARENT' | 'TEACHER', email: string
     identifier: email,
     password: demoPassword(),
   })) as any
-  return { token: res.data.access_token as string, userId: res.data.user_id as string }
+  return {
+    token: res.data.access_token as string,
+    refreshToken: res.data.refresh_token as string | undefined,
+    userId: res.data.user_id as string,
+  }
 }
 
 export async function login(identifier: string, password: string) {
   const res = (await apiPost('/api/v1/auth/login', { identifier, password })) as any
-  return { token: res.data.access_token as string, roles: res.data.roles as string[] }
+  return {
+    token: res.data.access_token as string,
+    refreshToken: res.data.refresh_token as string | undefined,
+    roles: res.data.roles as string[],
+  }
+}
+
+/**
+ * Wire the R6 refresh-on-expiry hook for the current session.
+ *
+ * The consoles are long-lived (a tutor keeps one open during lessons), so the
+ * short-lived access token must rotate instead of ejecting the user: one
+ * in-flight refresh, one retry, logged-out state on the second failure
+ * (lib/api.ts). Tokens stay in memory only — nothing is written to storage.
+ */
+export function attachSession(
+  refreshToken: string | undefined,
+  onToken: (accessToken: string) => void,
+  onSignedOut: () => void,
+) {
+  if (!refreshToken) return
+  registerSessionAuth(refreshToken, (access, nextRefresh) => {
+    if (access) onToken(access)
+    else onSignedOut()
+    if (nextRefresh) registerSessionAuth(nextRefresh, () => undefined)
+  })
+}
+
+/**
+ * End the session on the server too, not just in the browser.
+ *
+ * POST /auth/logout revokes the current session; clearing only local state left
+ * a live refresh token behind. Failures are non-fatal — the UI signs out anyway.
+ */
+export async function endSession(token: string) {
+  clearSessionAuth()
+  if (!token) return
+  await apiPost('/api/v1/auth/logout', {}, token).catch(() => undefined)
 }
 
 /** Reads the response `data` from an envelope, tolerating list endpoints. */

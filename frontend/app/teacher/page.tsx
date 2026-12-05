@@ -4,7 +4,9 @@ import { useCallback, useEffect, useMemo, useState } from 'react'
 import { apiGet, apiPatch, apiPost, apiRequest } from '../../lib/api'
 import {
   NOTIFICATION_ICON,
+  attachSession,
   demoPassword,
+  endSession,
   login as apiLogin,
   money,
   registerAndLogin,
@@ -197,8 +199,10 @@ export default function TeacherConsole() {
   async function loginExisting() {
     setAuthBusy(true); setAuthError('')
     try {
-      const { token: tk } = await apiLogin(email.trim() || 'teacher-dev@example.com', password)
-      setToken(tk); push('Signed in')
+      const { token: tk, refreshToken } = await apiLogin(email.trim() || 'teacher-dev@example.com', password)
+      setToken(tk)
+      attachSession(refreshToken, setToken, () => setToken(''))
+      push('Signed in')
     } catch (e: any) { setAuthError(e.message) } finally { setAuthBusy(false) }
   }
 
@@ -207,12 +211,15 @@ export default function TeacherConsole() {
     const nextEmail = email.trim() || `teacher-${Date.now()}@example.com`
     setEmail(nextEmail)
     try {
-      const { token: tk } = await registerAndLogin('TEACHER', nextEmail, 'Teacher User')
-      setToken(tk); push('Demo teacher account created and signed in')
+      const { token: tk, refreshToken } = await registerAndLogin('TEACHER', nextEmail, 'Teacher User')
+      setToken(tk)
+      attachSession(refreshToken, setToken, () => setToken(''))
+      push('Demo teacher account created and signed in')
     } catch (e: any) { setAuthError(e.message) } finally { setAuthBusy(false) }
   }
 
-  function signOut() {
+  async function signOut() {
+    await endSession(token)
     setToken('')
     setProfile(null); setMySubjects([]); setMyRules([]); setMySlots([]); setBookings([]); setSessions([])
     push('Signed out')
