@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from django.conf import settings
 from django.db import connection
 from rest_framework.decorators import api_view, authentication_classes, permission_classes
 from rest_framework.response import Response
@@ -886,3 +887,68 @@ def students_permission_item(request, student_id: str, permission_id: str):
     from .services import revoke_student_permission
     data = revoke_student_permission(request.user.id, student_id, permission_id, request_id=getattr(request, "request_id", None))
     return Response({"data": data, "request_id": getattr(request, "request_id", None)})
+
+
+# ---------------------------------------------------------------------------
+# R21 — task scheduler surface (admin Jobs console)
+# ---------------------------------------------------------------------------
+# Reads are ADMIN/OPS (the same audience as the manual job triggers); enabling,
+# pausing resets and cadence changes are audited like every other job action.
+@api_view(["GET"])
+@require_roles("ADMIN", "OPS")
+def admin_jobs(request):
+    from . import scheduler
+    write_security_event("ADMIN_ACCESS", user_id=request.user.id, severity=2,
+                         metadata={"entity": "scheduled_jobs",
+                                   "request_id": getattr(request, "request_id", None)})
+    return Response({
+        "data": {
+            "jobs": scheduler.list_jobs(),
+            "heartbeat": scheduler.heartbeat_status(),
+            "recent_runs": scheduler.recent_runs(limit=50),
+            "scheduler_enabled": settings.SCHEDULER_ENABLED,
+            "poll_interval_seconds": settings.SCHEDULER_POLL_SECONDS,
+        },
+        "request_id": getattr(request, "request_id", None),
+    })
+
+
+@api_view(["POST"])
+@require_roles("OPS", "ADMIN")
+def admin_job_run(request, job_key: str):
+    """Run one job now, out of band. Same code path as the scheduler."""
+    from . import scheduler
+    try:
+        result = scheduler.run_job(job_key, trigger="MANUAL", user_id=request.user.id,
+                                   roles=request.user.roles,
+                                   request_id=getattr(request, "request_id", None))
+    except KeyError:
+        raise ApiError("NOT_FOUND", "Unknown job.", 404, {"job_key": job_key})
+    return Response({"data": result, "request_id": getattr(request, "request_id", None)})
+
+
+@api_view(["PATCH"])
+@require_roles("OPS", "ADMIN")
+def admin_job_update(request, job_key: str):
+    from . import scheduler
+    data = request.data or {}
+    request_id = getattr(request, "request_id", None)
+    try:
+        if "is_enabled" in data:
+            result = scheduler.set_enabled(job_key, bool(data["is_enabled"]), request.user.id,
+                                           request.user.roles, request_id=request_id)
+        elif "interval_seconds" in data:
+            result = scheduler.set_interval(job_key, int(data["interval_seconds"]),
+                                            request.user.id, request.user.roles,
+                                            request_id=request_id)
+        elif data.get("action") == "reset":
+            result = scheduler.reset_job(job_key, request.user.id, request.user.roles,
+                                         request_id=request_id)
+        else:
+            raise ApiError("VALIDATION_ERROR",
+                           "Send is_enabled, interval_seconds, or action=reset.", 400)
+    except KeyError:
+        raise ApiError("NOT_FOUND", "Unknown job.", 404, {"job_key": job_key})
+    except ValueError as exc:
+        raise ApiError("VALIDATION_ERROR", str(exc), 400)
+    return Response({"data": result, "request_id": request_id})

@@ -101,6 +101,54 @@ def check_config() -> None:
         block("ALLOWED_HOSTS contains '*' — set the real hostnames")
     if "localhost" in getattr(settings, "ALLOWED_HOSTS", []) and deployed:
         warn("ALLOWED_HOSTS still lists localhost in a deployed environment")
+    check_scheduler_config(deployed)
+
+
+def check_scheduler_config(deployed: bool) -> None:
+    """Scheduler configuration (R21).
+
+    Two distinct failures, both serious in production:
+      * SCHEDULER_ENABLED=true with no runner process → enabled jobs never run,
+        holds never expire, and the marketplace slowly locks up;
+      * SCHEDULER_ENABLED=false in a deployed environment → nothing is
+        scheduled at all, so every job depends on a human clicking Run.
+    """
+    from django.conf import settings
+
+    try:
+        from edutrust_api import scheduler
+    except Exception as exc:  # noqa: BLE001
+        block(f"scheduler module failed to import: {exc}")
+        return
+
+    enabled = getattr(settings, "SCHEDULER_ENABLED", False)
+    if not enabled:
+        (block if deployed else warn)(
+            "SCHEDULER_ENABLED=false — no background jobs run on a schedule "
+            "(holds do not expire, payments are not reconciled)"
+        )
+        return
+    ok(f"scheduler enabled (poll {getattr(settings, 'SCHEDULER_POLL_SECONDS', '?')}s, "
+       f"stale threshold {getattr(settings, 'SCHEDULER_STALE_MULTIPLIER', 2)}x interval)")
+
+    heartbeat = scheduler.heartbeat_status(
+        stale_multiplier=getattr(settings, "SCHEDULER_STALE_MULTIPLIER", 2.0)
+    )
+    if heartbeat["enabled_jobs"] == 0:
+        (warn if not deployed else block)(
+            "no jobs are enabled — the scheduler process has nothing to do"
+        )
+    for job in heartbeat["stale"]:
+        block(f"scheduler job '{job['job_key']}' is stale: last run "
+              f"{job['stale_for_seconds']}s ago, interval {job['interval_seconds']}s "
+              f"(> {getattr(settings, 'SCHEDULER_STALE_MULTIPLIER', 2)}x)")
+    for job in heartbeat["paused"]:
+        # a paused job is stopped on purpose after repeated failures: it needs a
+        # human, so it blocks readiness rather than hiding in a warning
+        block(f"scheduler job '{job['job_key']}' is paused after "
+              f"{job['consecutive_failures']} failures — {job['last_error']}")
+    if heartbeat["healthy"]:
+        ok(f"scheduler heartbeat healthy ({heartbeat['enabled_jobs']} enabled job(s) on cadence)")
 
 
 # ---------------------------------------------------------------------------

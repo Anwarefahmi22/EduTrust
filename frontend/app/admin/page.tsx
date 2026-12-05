@@ -132,6 +132,11 @@ export default function AdminConsole() {
 
   // jobs / audit
   const [jobResult, setJobResult] = useState('')
+  const [jobRows, setJobRows] = useState<any[]>([])
+  const [jobHeartbeat, setJobHeartbeat] = useState<any | null>(null)
+  const [jobRuns, setJobRuns] = useState<any[]>([])
+  const [jobScheduler, setJobScheduler] = useState<{ enabled: boolean; poll: number } | null>(null)
+  const [jobBusy, setJobBusy] = useState('')
   const [notifyResult, setNotifyResult] = useState('')
   const [securityRows, setSecurityRows] = useState<any[]>([])
   const [eventRows, setEventRows] = useState<any[]>([])
@@ -390,13 +395,62 @@ export default function AdminConsole() {
   }
 
   // -------------------------------------------------------------- jobs/audit
-  async function runJob(path: string, label: string) {
+  const loadJobs = useCallback(async () => {
     try {
-      const res: any = await call(`/api/v1/internal/${path}`, 'POST', {}, `job-${label}-${crypto.randomUUID()}`)
+      const res: any = await apiGet('/api/v1/admin/jobs', token)
       const d = res.data || {}
-      setJobResult(`${label}: ${JSON.stringify(d).slice(0, 240)}`)
-      push(`${label} executed`)
+      setJobRows(d.jobs || [])
+      setJobHeartbeat(d.heartbeat || null)
+      setJobRuns(d.recent_runs || [])
+      setJobScheduler({ enabled: !!d.scheduler_enabled, poll: d.poll_interval_seconds || 0 })
+    } catch (e: any) { push(`Scheduler status rejected: ${e.message}`) }
+  }, [token, push])
+
+  async function runJob(path: string, label: string) {
+    // path is the legacy /internal/jobs/<x> slug; the scheduler keys differ only
+    // in spelling for the notification worker, handled by the caller.
+    const jobKey = path.replace(/^jobs\//, '')
+    setJobBusy(jobKey)
+    try {
+      const res: any = await apiPost(`/api/v1/admin/jobs/${jobKey}/run`, {}, token,
+        `job-${jobKey}-${crypto.randomUUID()}`)
+      const d = res.data || {}
+      setJobResult(`${label}: ${d.status} (${d.duration_ms}ms)${d.error ? ` — ${d.error}` : ''}`)
+      push(`${label} ${d.status === 'SUCCESS' ? 'executed' : d.status.toLowerCase()}`)
+      await loadJobs()
     } catch (e: any) { setJobResult(`${label} rejected: ${e.message}`) }
+    finally { setJobBusy('') }
+  }
+
+  async function setJobEnabled(jobKey: string, enabled: boolean) {
+    setJobBusy(jobKey)
+    try {
+      await apiPatch(`/api/v1/admin/jobs/${jobKey}`, { is_enabled: enabled }, token)
+      push(`${jobKey} ${enabled ? 'enabled' : 'disabled'}`)
+      await loadJobs()
+    } catch (e: any) { push(`Could not update ${jobKey}: ${e.message}`) }
+    finally { setJobBusy('') }
+  }
+
+  async function resetJob(jobKey: string) {
+    setJobBusy(jobKey)
+    try {
+      await apiPatch(`/api/v1/admin/jobs/${jobKey}`, { action: 'reset' }, token)
+      push(`${jobKey} unpaused`)
+      await loadJobs()
+    } catch (e: any) { push(`Could not reset ${jobKey}: ${e.message}`) }
+    finally { setJobBusy('') }
+  }
+
+  async function setJobInterval(jobKey: string, seconds: number) {
+    if (!Number.isFinite(seconds) || seconds < 60) { push('Interval must be at least 60 seconds'); return }
+    setJobBusy(jobKey)
+    try {
+      await apiPatch(`/api/v1/admin/jobs/${jobKey}`, { interval_seconds: Math.round(seconds) }, token)
+      push(`${jobKey} interval set to ${Math.round(seconds)}s`)
+      await loadJobs()
+    } catch (e: any) { push(`Could not change cadence: ${e.message}`) }
+    finally { setJobBusy('') }
   }
 
   async function runNotificationWorker() {
@@ -1161,57 +1215,163 @@ export default function AdminConsole() {
       {/* ----------------------------------------------------------------- jobs */}
       <section className="card" id="jobs">
         <div className="card-head">
-          <h2>Background jobs &amp; notifications</h2>
-          <span className="badge info">Idempotent · audited</span>
+          <h2>Background jobs &amp; scheduler</h2>
+          <div className="row">
+            <span className={`badge ${jobHeartbeat?.healthy === false ? 'danger' : 'success'}`}>
+              {jobHeartbeat?.healthy === false ? 'Heartbeat needs attention' : 'Heartbeat OK'}
+            </span>
+            <button className="btn-sm" onClick={loadJobs} disabled={!token}>Refresh</button>
+          </div>
         </div>
         <p className="card-sub">
-          There is no scheduler in this environment, so each Planning §11 job is triggered manually. Every run is
-          idempotent and safe to retry.
+          The scheduler (<code>manage.py run_scheduler</code>) runs the eight Planning §11 jobs on their own
+          cadence. Every job is idempotent and single-runner (a Postgres advisory lock), so a manual run
+          here is always safe — it just happens now instead of at the next tick.
         </p>
-        <div className="grid-3">
-          <div className="card-inset" style={{ marginTop: 0 }}>
-            <h4>Hold expiry</h4>
-            <p className="hint">Expire held bookings past their hold window and release their slots.</p>
-            <button onClick={() => runJob('jobs/expire-held-bookings', 'hold-expiry')} disabled={!token}>Run</button>
+
+        {jobScheduler && !jobScheduler.enabled && (
+          <div className="notice warning">
+            <span>
+              <b>No scheduler process is deployed.</b> Jobs only run when someone clicks Run — holds will not
+              expire and payments will not reconcile on their own.
+            </span>
           </div>
-          <div className="card-inset" style={{ marginTop: 0 }}>
-            <h4>Payment timeout</h4>
-            <p className="hint">Expire stale pending payments, reconcile against stored provider proof.</p>
-            <button onClick={() => runJob('jobs/payment-timeout', 'payment-timeout')} disabled={!token}>Run</button>
+        )}
+        {jobHeartbeat && jobHeartbeat.stale?.length > 0 && (
+          <div className="notice danger">
+            <span>
+              <b>{jobHeartbeat.stale.length} job(s) overdue.</b>{' '}
+              {jobHeartbeat.stale.map((j: any) => `${j.job_key} by ${Math.round(j.stale_for_seconds / 60)}m`).join(', ')}
+              {' '}— the runner may be down.
+            </span>
           </div>
-          <div className="card-inset" style={{ marginTop: 0 }}>
-            <h4>Trust metrics</h4>
-            <p className="hint">Rebuild every teacher’s trust metrics from sessions, reviews and disputes.</p>
-            <button onClick={() => runJob('jobs/recalc-trust-metrics', 'trust-metrics')} disabled={!token}>Run</button>
+        )}
+        {jobHeartbeat && jobHeartbeat.paused?.length > 0 && (
+          <div className="notice danger">
+            <span>
+              <b>{jobHeartbeat.paused.length} job(s) paused after repeated failures.</b>{' '}
+              {jobHeartbeat.paused.map((j: any) => j.job_key).join(', ')} — fix the cause, then Reset.
+            </span>
           </div>
-          <div className="card-inset" style={{ marginTop: 0 }}>
-            <h4>Payout eligibility</h4>
-            <p className="hint">Mark completed sessions eligible for payout grouping.</p>
-            <button onClick={() => runJob('jobs/payout-eligibility', 'payout-eligibility')} disabled={!token}>Run</button>
-          </div>
-          <div className="card-inset" style={{ marginTop: 0 }}>
-            <h4>Provider reconciliation</h4>
-            <p className="hint">Reconcile open payments and refunds against provider records.</p>
-            <button onClick={() => runJob('jobs/provider-reconciliation', 'provider-reconciliation')} disabled={!token}>Run</button>
-          </div>
-          <div className="card-inset" style={{ marginTop: 0 }}>
-            <h4>Cleanup</h4>
-            <p className="hint">Purge expired idempotency keys and housekeeping rows.</p>
-            <button onClick={() => runJob('jobs/cleanup', 'cleanup')} disabled={!token}>Run</button>
-          </div>
-          <div className="card-inset" style={{ marginTop: 0 }}>
-            <h4>Slot generation</h4>
-            <p className="hint">Extend every active rule’s slots across the 28-day horizon.</p>
-            <button onClick={() => runJob('jobs/generate-slots', 'generate-slots')} disabled={!token}>Run</button>
-          </div>
-          <div className="card-inset" style={{ marginTop: 0 }}>
-            <h4>Notification dispatch</h4>
-            <p className="hint">Drain pending in-app notifications to delivered (in-app only).</p>
-            <button onClick={runNotificationWorker} disabled={!token}>Run</button>
-          </div>
+        )}
+
+        {jobRows.length === 0
+          ? <div className="empty">Sign in and press Refresh to load the schedule.</div>
+          : (
+            <div className="tablewrap">
+              <table className="data">
+                <thead>
+                  <tr>
+                    <th>Job</th><th>Every</th><th>Enabled</th><th>Last run</th><th>Next run</th>
+                    <th>Result</th><th>Failures</th><th />
+                  </tr>
+                </thead>
+                <tbody>
+                  {jobRows.map((j) => {
+                    const paused = j.is_paused || j.is_paused_by_failures
+                    return (
+                      <tr key={j.job_key}>
+                        <td>
+                          <b>{j.display_name}</b>
+                          <div className="small muted mono">{j.job_key}</div>
+                        </td>
+                        <td className="nowrap">
+                          <input
+                            aria-label={`Interval for ${j.job_key}`}
+                            type="number"
+                            min={60}
+                            step={30}
+                            defaultValue={j.interval_seconds}
+                            onBlur={(e) => {
+                              const next = Number(e.target.value)
+                              if (next !== j.interval_seconds) setJobInterval(j.job_key, next)
+                            }}
+                            style={{ width: 90 }}
+                            disabled={!token || jobBusy === j.job_key}
+                          />
+                          <span className="small muted">s</span>
+                        </td>
+                        <td>
+                          <input
+                            type="checkbox"
+                            aria-label={`Enable ${j.job_key}`}
+                            checked={!!j.is_enabled}
+                            disabled={!token || jobBusy === j.job_key}
+                            onChange={(e) => setJobEnabled(j.job_key, e.target.checked)}
+                          />
+                        </td>
+                        <td className="nowrap small">{j.last_run_at ? when(j.last_run_at) : <span className="muted">never</span>}</td>
+                        <td className="nowrap small">
+                          {j.is_enabled && !paused
+                            ? <span className={j.is_due ? 'badge warning' : ''}>{j.is_due ? 'due now' : when(j.next_run_at)}</span>
+                            : <span className="muted">—</span>}
+                        </td>
+                        <td>
+                          {j.last_status
+                            ? <span className={`badge ${j.last_status === 'SUCCESS' ? 'success' : 'danger'}`}>{j.last_status}</span>
+                            : <span className="badge muted">no runs</span>}
+                          {j.last_error && <div className="small muted" style={{ maxWidth: 260 }}>{j.last_error}</div>}
+                        </td>
+                        <td>
+                          {j.consecutive_failures > 0
+                            ? <span className="badge danger">{j.consecutive_failures}/{j.failure_threshold}</span>
+                            : <span className="muted">0</span>}
+                          {paused && <div className="small" style={{ color: 'var(--danger-700)' }}>paused</div>}
+                        </td>
+                        <td className="nowrap">
+                          <button className="btn-sm" onClick={() => runJob(j.job_key, j.job_key)}
+                            disabled={!token || jobBusy === j.job_key}>
+                            {jobBusy === j.job_key ? 'Working…' : 'Run now'}
+                          </button>
+                          {paused && (
+                            <button className="btn-sm" style={{ marginLeft: 6 }}
+                              onClick={() => resetJob(j.job_key)} disabled={!token || jobBusy === j.job_key}>
+                              Reset
+                            </button>
+                          )}
+                        </td>
+                      </tr>
+                    )
+                  })}
+                </tbody>
+              </table>
+            </div>
+          )}
+
+        <div className="row" style={{ marginTop: 12 }}>
+          <button className="btn-sm" onClick={() => runJob('send-pending-notifications', 'notification dispatch')} disabled={!token}>Run notification worker</button>
+          <span className="small muted">In-app delivery only (OPS-POL-009).</span>
         </div>
         {jobResult && <p className="hint" style={{ marginTop: 10 }}>{jobResult}</p>}
         {notifyResult && <p className="hint">{notifyResult}</p>}
+
+        <hr className="divider" />
+        <div className="card-head">
+          <h3 style={{ margin: 0, fontSize: 16 }}>Recent runs</h3>
+          <span className="badge plain">Append-only history</span>
+        </div>
+        {jobRuns.length === 0
+          ? <div className="empty">No runs recorded yet.</div>
+          : (
+            <div className="tablewrap">
+              <table className="data">
+                <thead><tr><th>Job</th><th>Trigger</th><th>Status</th><th>Started</th><th>Took</th><th>Error</th></tr></thead>
+                <tbody>
+                  {jobRuns.slice(0, 25).map((r) => (
+                    <tr key={r.id}>
+                      <td className="mono small">{r.job_key}</td>
+                      <td><span className={`badge ${r.trigger === 'SCHEDULED' ? 'info' : 'plain'}`}>{r.trigger}</span></td>
+                      <td><span className={`badge ${r.status === 'SUCCESS' ? 'success' : r.status === 'FAILED' ? 'danger' : 'muted'}`}>{r.status}</span></td>
+                      <td className="nowrap small">{when(r.started_at)}</td>
+                      <td className="nowrap small">{r.duration_ms != null ? `${r.duration_ms}ms` : '—'}</td>
+                      <td className="small muted" style={{ maxWidth: 320 }}>{r.error_message || '—'}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+
         <hr className="divider" />
         <h4>Activity</h4>
         {activity.length === 0

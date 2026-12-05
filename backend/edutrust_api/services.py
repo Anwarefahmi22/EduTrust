@@ -1201,7 +1201,11 @@ def run_hold_expiry_job(user_id: str, roles: list[str], request_id: str | None =
       bookings belong to the separate payment-timeout job (Planning §11 job 2,
       'do not auto-confirm without provider proof' — not implemented here).
     """
-    actor_role = "ADMIN" if "ADMIN" in roles else "OPS"
+    # R21: the scheduler has no human actor; a NULL actor_role (+ NULL
+    # actor_user_id) is how the ledger distinguishes a scheduled run from a
+    # person clicking Run. The role_name enum has no SYSTEM member, so NULL is
+    # the honest encoding rather than inventing a fake OPS user.
+    actor_role = None if "SYSTEM" in (roles or []) else ("ADMIN" if "ADMIN" in roles else "OPS")
     result = expire_held_bookings()
     write_event("ADMIN_ACTION", "booking", None, actor_user_id=user_id, actor_role=actor_role,
                 request_id=request_id, metadata={"action": "EXPIRE_HELD_BOOKINGS", "job": True,
@@ -1247,7 +1251,11 @@ def run_payment_timeout_job(user_id: str, roles: list[str], request_id: str | No
       booking + payments); a repeated run makes zero changes and only
       re-reports the lingering stale pending payments.
     """
-    actor_role = "ADMIN" if "ADMIN" in roles else "OPS"
+    # R21: the scheduler has no human actor; a NULL actor_role (+ NULL
+    # actor_user_id) is how the ledger distinguishes a scheduled run from a
+    # person clicking Run. The role_name enum has no SYSTEM member, so NULL is
+    # the honest encoding rather than inventing a fake OPS user.
+    actor_role = None if "SYSTEM" in (roles or []) else ("ADMIN" if "ADMIN" in roles else "OPS")
     summary = {
         "expired_bookings": 0, "expired_booking_ids": [],
         "failures_reconciled": 0,
@@ -1390,7 +1398,11 @@ def run_trust_metrics_job(user_id: str, roles: list[str], request_id: str | None
       LOCAL inside its transaction), satisfying 'only worker can update
       derived metrics' — the trigger guard is verified by tests.
     """
-    actor_role = "ADMIN" if "ADMIN" in roles else "OPS"
+    # R21: the scheduler has no human actor; a NULL actor_role (+ NULL
+    # actor_user_id) is how the ledger distinguishes a scheduled run from a
+    # person clicking Run. The role_name enum has no SYSTEM member, so NULL is
+    # the honest encoding rather than inventing a fake OPS user.
+    actor_role = None if "SYSTEM" in (roles or []) else ("ADMIN" if "ADMIN" in roles else "OPS")
     with tx():
         execute("SET LOCAL edutrust.internal_metric_update = on")
         updated = execute(
@@ -1521,7 +1533,11 @@ def run_payout_eligibility_job(user_id: str, roles: list[str], request_id: str |
     - One payout draft per teacher per run (all of that teacher's currently
       eligible sessions), deterministic lock order (teacher_id, session_id).
     """
-    actor_role = "ADMIN" if "ADMIN" in roles else "OPS"
+    # R21: the scheduler has no human actor; a NULL actor_role (+ NULL
+    # actor_user_id) is how the ledger distinguishes a scheduled run from a
+    # person clicking Run. The role_name enum has no SYSTEM member, so NULL is
+    # the honest encoding rather than inventing a fake OPS user.
+    actor_role = None if "SYSTEM" in (roles or []) else ("ADMIN" if "ADMIN" in roles else "OPS")
     summary = {"payouts_created": 0, "payouts": [], "sessions_identified": 0, "skipped": {}}
     with tx():
         candidates = fetchall(
@@ -1655,7 +1671,11 @@ def run_provider_reconciliation_job(user_id: str, roles: list[str], request_id: 
       20 mismatch ids) + ADMIN_ACCESS jobs_provider_reconciliation; the full
       mismatch lists are returned in the response.
     """
-    actor_role = "ADMIN" if "ADMIN" in roles else "OPS"
+    # R21: the scheduler has no human actor; a NULL actor_role (+ NULL
+    # actor_user_id) is how the ledger distinguishes a scheduled run from a
+    # person clicking Run. The role_name enum has no SYSTEM member, so NULL is
+    # the honest encoding rather than inventing a fake OPS user.
+    actor_role = None if "SYSTEM" in (roles or []) else ("ADMIN" if "ADMIN" in roles else "OPS")
     mismatches = {"payment": [], "refund": [], "payout": []}
     in_flight = {"payment": 0, "refund": 0, "payout": 0}
     with tx():
@@ -1787,7 +1807,11 @@ def run_cleanup_job(user_id: str, roles: list[str], request_id: str | None = Non
       re-run deletes 0); every run audited (ADMIN_ACTION
       RUN_CLEANUP_JOB + ADMIN_ACCESS jobs_cleanup).
     """
-    actor_role = "ADMIN" if "ADMIN" in roles else "OPS"
+    # R21: the scheduler has no human actor; a NULL actor_role (+ NULL
+    # actor_user_id) is how the ledger distinguishes a scheduled run from a
+    # person clicking Run. The role_name enum has no SYSTEM member, so NULL is
+    # the honest encoding rather than inventing a fake OPS user.
+    actor_role = None if "SYSTEM" in (roles or []) else ("ADMIN" if "ADMIN" in roles else "OPS")
     BATCH = 1000
     with tx():
         # --- idempotency keys: expired rows of every status ---
@@ -2187,7 +2211,11 @@ def run_slot_generation_job(user_id: str, roles: list[str], request_id: str | No
       generation runs would otherwise bloat the event ledger weekly; the
       rule CRUD endpoints carry the §10 SLOT_CREATED/SLOT_UPDATED events).
     """
-    actor_role = "ADMIN" if "ADMIN" in roles else "OPS"
+    # R21: the scheduler has no human actor; a NULL actor_role (+ NULL
+    # actor_user_id) is how the ledger distinguishes a scheduled run from a
+    # person clicking Run. The role_name enum has no SYSTEM member, so NULL is
+    # the honest encoding rather than inventing a fake OPS user.
+    actor_role = None if "SYSTEM" in (roles or []) else ("ADMIN" if "ADMIN" in roles else "OPS")
     summary = {"rules_processed": 0, "slots_generated": 0, "skipped_overlaps": [], "rules_skipped": {}}
     with tx():
         rules = fetchall("SELECT * FROM edutrust.availability_rules WHERE is_active ORDER BY teacher_id, id FOR UPDATE")
@@ -3070,7 +3098,11 @@ def send_pending_notifications(user_id: str, roles: list[str], request_id: str |
     (oldest first): IN_APP due now -> DELIVERED (sent_at+delivered_at); other
     channels -> FAILED (disabled in DEV, OPS-POL-009); future scheduled_for ->
     left PENDING. Idempotent (guarded updates); audited."""
-    actor_role = "ADMIN" if "ADMIN" in roles else "OPS"
+    # R21: the scheduler has no human actor; a NULL actor_role (+ NULL
+    # actor_user_id) is how the ledger distinguishes a scheduled run from a
+    # person clicking Run. The role_name enum has no SYSTEM member, so NULL is
+    # the honest encoding rather than inventing a fake OPS user.
+    actor_role = None if "SYSTEM" in (roles or []) else ("ADMIN" if "ADMIN" in roles else "OPS")
     write_event("ADMIN_ACTION", "notifications", None, actor_user_id=user_id, actor_role=actor_role,
                 request_id=request_id, metadata={"action": "SEND_PENDING_NOTIFICATIONS", "worker": True})
     write_security_event("ADMIN_ACCESS", user_id=user_id, severity=2,

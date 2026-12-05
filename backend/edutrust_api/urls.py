@@ -72,6 +72,10 @@ urlpatterns = [
     path("admin/payments/<uuid:payment_id>", views.admin_payment_detail),
     path("admin/bookings", views.admin_bookings),
     path("admin/events", views.admin_events),
+    # R21: task scheduler visibility + controls
+    path("admin/jobs", views.admin_jobs),
+    path("admin/jobs/<str:job_key>/run", views.admin_job_run),
+    path("admin/jobs/<str:job_key>", views.admin_job_update),
     path("admin/security-events", views.admin_security_events),
 
     # Vertical Slice 4: verified review + basic dispute foundation
