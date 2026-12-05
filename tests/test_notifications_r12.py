@@ -220,7 +220,15 @@ def test_payout_failure_notifies_teacher_and_ops_admin():
     n = notifications_for(t_user, payout_id)[0]
     assert n["channel"] == "IN_APP" and n["status"] == "PENDING"
     assert n["event_type"] is None and n["entity_type"] == "payout" and n["title"] == title
-    # every OPS/ADMIN user got exactly one for this payout (they are distinct from the teacher)
-    ops_admin_count = sql("SELECT count(*)::int FROM edutrust.user_roles WHERE role IN ('OPS','ADMIN')")[0]
+    # every OPS/ADMIN user got exactly one for this payout (they are distinct from the teacher).
+    # The recipient set is DISTINCT users: user_roles is (user_id, role), so a multi-role
+    # account (e.g. OPS + ADMIN) appears twice in the role table but must be notified once.
+    ops_admin_count = sql(
+        "SELECT count(DISTINCT user_id)::int FROM edutrust.user_roles WHERE role IN ('OPS','ADMIN')"
+    )[0]
     total = sql("SELECT count(*)::int FROM edutrust.notifications WHERE entity_id=%s AND title=%s", [payout_id, title])[0]
+    distinct_recipients = sql(
+        "SELECT count(DISTINCT user_id)::int FROM edutrust.notifications WHERE entity_id=%s AND title=%s", [payout_id, title]
+    )[0]
     assert total == ops_admin_count + 1, (total, ops_admin_count)
+    assert distinct_recipients == total, (distinct_recipients, total)
