@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 from django.db import IntegrityError, DatabaseError
+from rest_framework.exceptions import AuthenticationFailed
 from rest_framework.views import exception_handler as drf_exception_handler
 from rest_framework.response import Response
 
@@ -33,6 +34,13 @@ def exception_handler(exc, context):
         if "is not available" in text or "duplicate key value" in text or "conflicts with existing" in text:
             return error_response(request, "BOOKING_SLOT_UNAVAILABLE", "The selected slot is no longer available.", 409)
         return error_response(request, "DATABASE_ERROR", "A database operation failed.", 500)
+    if isinstance(exc, AuthenticationFailed):
+        # Preserve the specific auth-failure code (USER_SUSPENDED,
+        # SESSION_REVOKED, TOKEN_EXPIRED, INVALID_TOKEN, ...) instead of
+        # collapsing it to AUTH_REQUIRED. Anonymous (NotAuthenticated) still
+        # falls through to drf_exception_handler -> 401 AUTH_REQUIRED.
+        detail = exc.detail if isinstance(exc.detail, str) else "AUTH_REQUIRED"
+        return error_response(request, detail, "Authentication failed.", 401)
     response = drf_exception_handler(exc, context)
     if response is not None:
         code = "VALIDATION_ERROR" if response.status_code == 400 else "API_ERROR"
