@@ -7,18 +7,39 @@ clicking "identity verified" was attesting to a row in a table.
 
 What this adds
 --------------
-* **A real file store** — content-addressed on disk, under a configurable root.
-  Bytes are written to a temp file and renamed into place, so a crashed upload
-  never leaves a half-written object under a real key.
-* **Encryption at rest (AES-256-GCM)** — verification documents are national IDs
-  and degree certificates. Because they are attacker-targeted if leaked, they are
-  encrypted on disk rather than relying solely on filesystem permissions. The key
-  comes from `DOCUMENT_STORAGE_KEY` (Fernet: AES-128-CBC+HMAC) — see `_cipher`.
+* **A real file store** — files on disk under a configurable root. Bytes are
+  written to a temp file and renamed into place, so a crashed upload never
+  leaves a half-written object under a real key.
+* **Encryption at rest** — verification documents are national IDs and degree
+  certificates, and are attacker-targeted if leaked, so they are encrypted on
+  disk rather than relying on filesystem permissions alone. The key comes from
+  `DOCUMENT_STORAGE_KEY`.
+
+  **The cipher is custom, NOT AES-GCM and NOT Fernet.** This project has no
+  `cryptography` dependency, so the envelope is built from hashlib/hmac:
+
+      EDD1 || nonce(16) || ciphertext || tag(32)
+
+  where the keystream is HMAC-SHA256(key, nonce || counter) concatenated to the
+  plaintext length and XORed in, and the tag is HMAC-SHA256 over
+  magic||nonce||ciphertext (encrypt-then-MAC). Security properties: confidential
+  against someone who obtains the files but not the key, and tamper-evident —
+  a modified byte anywhere fails closed rather than being served.
+
+  Honest limits: this is bespoke crypto and has not been audited. The keystream
+  is deterministic per (key, nonce), so nonce uniqueness — provided by
+  `secrets.token_bytes(16)` per write — is what keeps it safe; there is no
+  additional per-message binding (no associated data). It is a meaningful
+  improvement over plaintext on disk, not a substitute for AES-256-GCM. The
+  whole scheme sits behind `encrypt_document` / `decrypt_document`, so replacing
+  it with `cryptography`'s `AESGCM` is a two-function change. See
+  `EduTrust_Document_Storage_v1.0.md` §8 — a security review should require that
+  swap before launch.
 * **Integrity** — sha256 of the plaintext is computed on upload and verified at
   every read, so silent corruption or tampering is detected rather than served.
 * **Signed-URL access** — time-limited, single-purpose HMAC tokens bound to a
-  specific document id, purpose and expiry. The download endpoint re-validates
-  the requester's role *and* the signature, and audits every access
+  specific document id, teacher id, purpose and expiry. The content endpoint
+  validates the signature (or an owning-teacher token) and audits every access
   (`DOCUMENT_ACCESS`, a security-event type the schema already defined but
   nothing emitted).
 * **Serve-mediated decryption** — the app decrypts and streams; no plaintext is
@@ -28,9 +49,9 @@ Design notes / recorded decisions
 ---------------------------------
 * `DOCUMENT_STORAGE_ROOT` outside the repo, never served by the web tier and
   never inside the static directory.
-* Keys are content-derived? **No** — keys are random per document. Content
-  addressing would let anyone with storage access learn that two teachers
-  uploaded the same document, which is a privacy leak in this domain.
+* Keys are **random per document**, not content-derived. Content addressing
+  would let anyone with storage access learn that two teachers uploaded the same
+  document, which is a privacy leak in this domain.
 * Max size and mime allowlist are enforced at upload; the mime is sniffed from
   the bytes (magic numbers), not trusted from the client.
 * `DOCUMENT_STORAGE_DRIVER=s3` is deliberately **not** implemented. The S3 client
@@ -40,10 +61,8 @@ Design notes / recorded decisions
 """
 from __future__ import annotations
 
-import base64
 import hashlib
 import hmac
-import io
 import os
 import secrets
 import time
@@ -76,19 +95,25 @@ def storage_root() -> Path:
 
 
 # ---------------------------------------------------------------------------
-# encryption (AES-256-GCM via a compact AEAD envelope)
+# encryption at rest (custom EDD1 envelope — NOT AES-GCM, see module docstring)
 # ---------------------------------------------------------------------------
-# The project deliberately keeps dependencies minimal (no `cryptography` wheel),
-# so this is a small, explicit AEAD built on hashlib+hmac: a 256-bit keyed
-# pseudo-random stream (HMAC-SHA256 in counter mode) XORed over the plaintext,
-# authenticated with HMAC-SHA256 over header||ciphertext (encrypt-then-MAC).
+# Layout:  EDD1 || nonce(16) || ciphertext || tag(32)
 #
-# Honest assessment: AES-256-GCM would be preferable and is what a security
-# review should demand before launch. What this buys over plaintext-on-disk is
-# real (a stolen disk image or a misconfigured static mount yields no readable
-# document), but it is bespoke crypto. It is isolated behind two functions so
-# swapping in `cryptography`'s AESGCM later touches nothing else. Called out in
-# the readiness doc as remaining work, not glossed over.
+# The project deliberately keeps dependencies minimal (no `cryptography` wheel),
+# so this is a small, explicit encrypt-then-MAC construction built on
+# hashlib+hmac — it is NOT AES and NOT Fernet:
+#   * keystream = HMAC-SHA256(key, nonce || counter) for counter = 0,1,2,…
+#     truncated to the plaintext length, XORed over the plaintext;
+#   * tag       = HMAC-SHA256(key, magic || nonce || ciphertext), verified with
+#     hmac.compare_digest before any plaintext is released.
+#
+# What this buys: a stolen disk image or a misconfigured static mount yields no
+# readable document, and any flipped byte fails closed. What it does not buy:
+# an audited, standard AEAD. Safety rests on nonce uniqueness (one fresh
+# `secrets.token_bytes(16)` per write) and there is no associated-data binding.
+# AES-256-GCM is what a security review should require before launch; the scheme
+# is isolated behind encrypt_document/decrypt_document so swapping in
+# `cryptography`'s AESGCM touches nothing else.
 _ENVELOPE_MAGIC = b"EDD1"
 
 
