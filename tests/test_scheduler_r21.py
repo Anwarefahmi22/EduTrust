@@ -521,3 +521,113 @@ def test_disabled_jobs_are_not_part_of_the_heartbeat():
     status = scheduler.heartbeat_status()
     assert status["enabled_jobs"] == 0
     assert status["healthy"] is True
+
+
+# --- R21.8 abandoned runs ---------------------------------------------------
+# A runner that is SIGKILLed mid-job never updates its `job_runs` row, so the
+# row stays RUNNING forever: the admin history claims a job is still executing
+# hours after it died, and the readiness gate looks clean. These pin the
+# reconciliation that closes such rows out as FAILED.
+
+
+def _started_run(job_key: str, started_at_sql: str) -> str:
+    from edutrust_api.db import fetchone
+
+    row = fetchone(
+        """
+        INSERT INTO edutrust.job_runs (job_key, trigger, status, started_at)
+        VALUES (%s, 'SCHEDULED', 'RUNNING', now() - %s::interval)
+        RETURNING id::text
+        """,
+        [job_key, started_at_sql],
+    )
+    return row["id"]
+
+
+def test_abandoned_run_is_reported_and_reconciled():
+    from edutrust_api.db import fetchone
+
+    run_id = _started_run("cleanup", "3 hours")
+
+    # read-only reporting first (this is what the readiness gate calls)
+    stuck = [r for r in scheduler.stale_running_runs() if r["id"] == run_id]
+    assert len(stuck) == 1
+    assert stuck[0]["job_key"] == "cleanup"
+
+    fixed = scheduler.reconcile_stale_runs()
+    assert fixed >= 1
+
+    row = fetchone(
+        "SELECT status, error_type, finished_at, duration_ms FROM edutrust.job_runs WHERE id = %s",
+        [run_id],
+    )
+    assert row["status"] == "FAILED"
+    assert row["error_type"] == "RunnerTerminated"
+    assert row["finished_at"] is not None, "an abandoned run must be closed, not left open"
+    assert row["duration_ms"] > 0
+
+
+def test_fresh_run_is_not_reconciled():
+    from edutrust_api.db import fetchone
+
+    # currently executing — must be left alone, or we would kill live runs
+    run_id = _started_run("cleanup", "30 seconds")
+    scheduler.reconcile_stale_runs()
+    row = fetchone("SELECT status FROM edutrust.job_runs WHERE id = %s", [run_id])
+    assert row["status"] == "RUNNING"
+
+
+def test_reconciliation_is_idempotent():
+    run_id = _started_run("cleanup", "5 hours")
+    scheduler.reconcile_stale_runs()
+    scheduler.reconcile_stale_runs()
+    from edutrust_api.db import fetchone
+
+    row = fetchone("SELECT status FROM edutrust.job_runs WHERE id = %s", [run_id])
+    assert row["status"] == "FAILED"
+
+
+# --- R21.9 the readiness gate must not look past a broken job ---------------
+# The gate returned early whenever SCHEDULER_ENABLED was false — which is the
+# default in every deployment — so a paused, failing job was invisible in
+# exactly the configuration a fresh install has.
+
+
+def _readiness_output(monkeypatch, *, enabled: bool) -> str:
+    import importlib.util
+
+    from django.conf import settings
+
+    monkeypatch.setattr(settings, "SCHEDULER_ENABLED", enabled)
+    spec = importlib.util.spec_from_file_location(
+        "readiness_check_under_test", ROOT / "scripts" / "readiness_check.py"
+    )
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+
+    lines: list[str] = []
+    monkeypatch.setattr(module, "warn", lambda m: lines.append(f"WARN {m}"))
+    monkeypatch.setattr(module, "block", lambda m: lines.append(f"BLOCK {m}"))
+    monkeypatch.setattr(module, "ok", lambda m: lines.append(f"PASS {m}"))
+    module.check_scheduler_config(deployed=False)
+    return "\n".join(lines)
+
+
+def test_readiness_reports_paused_job_even_when_scheduler_disabled(monkeypatch):
+    from edutrust_api.db import execute
+
+    execute(
+        "UPDATE edutrust.scheduled_jobs SET is_enabled = true, is_paused = true, "
+        "consecutive_failures = 3, last_error = 'boom' WHERE job_key = 'cleanup'"
+    )
+    out = _readiness_output(monkeypatch, enabled=False)
+    assert "cleanup" in out
+    assert "paused" in out.lower()
+    assert "SCHEDULER_ENABLED=false" in out
+
+
+def test_readiness_reports_abandoned_run_when_scheduler_disabled(monkeypatch):
+    _started_run("cleanup", "3 hours")
+    out = _readiness_output(monkeypatch, enabled=False)
+    assert "RUNNING" in out
+    assert "terminated mid-job" in out

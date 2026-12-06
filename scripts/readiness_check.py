@@ -108,11 +108,17 @@ def check_config() -> None:
 def check_scheduler_config(deployed: bool) -> None:
     """Scheduler configuration (R21).
 
-    Two distinct failures, both serious in production:
+    Three distinct failures, all serious in production:
       * SCHEDULER_ENABLED=true with no runner process → enabled jobs never run,
         holds never expire, and the marketplace slowly locks up;
       * SCHEDULER_ENABLED=false in a deployed environment → nothing is
-        scheduled at all, so every job depends on a human clicking Run.
+        scheduled at all, so every job depends on a human clicking Run;
+      * a job paused after repeated failures, or a run abandoned mid-flight,
+        → something is broken right now and needs a human.
+
+    The last two are reported **even when SCHEDULER_ENABLED is false**: a paused
+    job used to be invisible in exactly the configuration most deployments
+    start from, which is the opposite of what a gate is for.
     """
     from django.conf import settings
 
@@ -123,18 +129,35 @@ def check_scheduler_config(deployed: bool) -> None:
         return
 
     enabled = getattr(settings, "SCHEDULER_ENABLED", False)
-    if not enabled:
+    if enabled:
+        ok(f"scheduler enabled (poll {getattr(settings, 'SCHEDULER_POLL_SECONDS', '?')}s, "
+           f"stale threshold {getattr(settings, 'SCHEDULER_STALE_MULTIPLIER', 2)}x interval)")
+    else:
+        # Nothing is scheduled, which is a blocker in a deployment and a warning
+        # in DEV — but DO NOT return here. The next checks look at the job table,
+        # and that looked fine while a paused, failing job was invisible simply
+        # because SCHEDULER_ENABLED was false.
         (block if deployed else warn)(
-            "SCHEDULER_ENABLED=false — no background jobs run on a schedule "
-            "(holds do not expire, payments are not reconciled)"
+            "SCHEDULER_ENABLED=false — jobs only run via manual triggers "
+            "(holds do not expire, payments are not reconciled on their own)"
         )
-        return
-    ok(f"scheduler enabled (poll {getattr(settings, 'SCHEDULER_POLL_SECONDS', '?')}s, "
-       f"stale threshold {getattr(settings, 'SCHEDULER_STALE_MULTIPLIER', 2)}x interval)")
+        for job in [j for j in scheduler.list_jobs() if j["is_enabled"]]:
+            warn(f"job '{job['job_key']}' is enabled but no scheduler is configured — "
+                 f"it will never run on its own")
+
+    # abandoned runs: a job_runs row stuck in RUNNING means a runner died mid-job
+    stuck = scheduler.stale_running_runs()
+    for run in stuck:
+        (block if deployed else warn)(
+            f"job run for '{run['job_key']}' has been RUNNING since "
+            f"{run['started_at']:%Y-%m-%d %H:%M} — a runner was terminated mid-job "
+            f"(reconciled automatically on the next runner start)"
+        )
 
     heartbeat = scheduler.heartbeat_status(
         stale_multiplier=getattr(settings, "SCHEDULER_STALE_MULTIPLIER", 2.0)
     )
+    # paused jobs are covered by heartbeat["paused"] below regardless of the flag
     if heartbeat["enabled_jobs"] == 0:
         (warn if not deployed else block)(
             "no jobs are enabled — the scheduler process has nothing to do"
