@@ -46,6 +46,7 @@ import traceback
 import zlib
 from datetime import timedelta
 
+from django.conf import settings
 from django.db import connection, transaction
 from django.utils import timezone
 
@@ -58,8 +59,14 @@ SYSTEM_ACTOR = "SYSTEM_SCHEDULER"
 # 32-bit advisory lock namespace for this application, so the scheduler's keys
 # cannot collide with other tooling sharing the database.
 _LOCK_NAMESPACE = 0x0ED0
-# Don't hammer a job that is due but whose previous run is still in flight.
-_RUNNING_STALE_AFTER = timedelta(hours=2)
+# A `job_runs` row is written as RUNNING before a job executes and updated on
+# completion. If the runner is SIGKILLed mid-job (or the host dies) the row is
+# never updated and stays RUNNING forever, which makes the history lie about a
+# run that is long over. Rows older than this are closed out as FAILED by
+# reconcile_stale_runs(), which the runner calls on start and on every pass.
+_RUNNING_STALE_AFTER = timedelta(
+    seconds=int(getattr(settings, "SCHEDULER_RUNNING_STALE_SECONDS", 3600))
+)
 
 
 # ---------------------------------------------------------------------------
@@ -260,6 +267,70 @@ def run_job(job_key: str, trigger: str = "SCHEDULED", user_id: str | None = None
     finally:
         _unlock(job_key)
         guard.release()
+
+
+def stale_running_runs(older_than: timedelta | None = None) -> list[dict]:
+    """job_runs rows still RUNNING past the abandonment window (read-only).
+
+    Used by the readiness gate to report a dead runner without mutating anything.
+    """
+    return fetchall(
+        """
+        SELECT id::text, job_key, started_at
+        FROM edutrust.job_runs
+        WHERE status = 'RUNNING' AND started_at < now() - %s
+        ORDER BY started_at
+        """,
+        [older_than or _RUNNING_STALE_AFTER],
+    )
+
+
+def reconcile_stale_runs(older_than: timedelta | None = None) -> int:
+    """Close out job_runs rows abandoned mid-flight. Returns how many were fixed.
+
+    A run is abandoned when it is still RUNNING long after it can plausibly have
+    been in flight — the process was killed, the host died, or the connection
+    dropped without the completion update. Leaving these as RUNNING makes the
+    admin history claim a job is still executing hours later, and (worse) hides
+    that it actually died. They are closed as FAILED with an explicit reason and
+    counted against the job, so a crash loop surfaces in the heartbeat instead of
+    looking like a job that simply never finishes.
+    """
+    window = older_than or _RUNNING_STALE_AFTER
+    stale = fetchall(
+        """
+        SELECT id::text, job_key, started_at
+        FROM edutrust.job_runs
+        WHERE status = 'RUNNING' AND started_at < now() - %s
+        """,
+        [window],
+    )
+    if not stale:
+        return 0
+    for row in stale:
+        duration_ms = int((timezone.now() - row["started_at"]).total_seconds() * 1000)
+        execute(
+            """
+            UPDATE edutrust.job_runs
+            SET status = 'FAILED', finished_at = now(), duration_ms = %s,
+                error_type = 'RunnerTerminated',
+                error_message = 'The runner stopped before this job finished (process killed or host lost).'
+            WHERE id = %s AND status = 'RUNNING'
+            """,
+            [duration_ms, row["id"]],
+        )
+        _record_failure(
+            row["job_key"], duration_ms, "RunnerTerminated",
+            "runner stopped before the job finished",
+        )
+        write_security_event(
+            "SUSPICIOUS_ACTIVITY", None, severity=2,
+            metadata={"entity": "scheduler", "event": "ABANDONED_JOB_RUN",
+                      "job_key": row["job_key"], "run_id": row["id"]},
+        )
+        log.warning("job_run_reconciled job=%s run=%s age_s=%s",
+                    row["job_key"], row["id"], int(duration_ms / 1000))
+    return len(stale)
 
 
 def _record_run(job_key: str, trigger: str, status: str, actor_role: str | None,
@@ -513,6 +584,12 @@ def loop(interval_seconds: int = 20, max_iterations: int | None = None, stop_eve
     transactional across jobs: one failing job must not delay the others.
     """
     log.info("scheduler_started poll_interval=%ss", interval_seconds)
+    # a previous process may have been killed mid-job; close those out before
+    # scheduling anything new, otherwise the history keeps claiming RUNNING
+    try:
+        reconcile_stale_runs()
+    except Exception:  # noqa: BLE001 - never stop the loop from starting
+        log.exception("scheduler_reconcile_failed")
     iteration = 0
     while True:
         if stop_event is not None and stop_event.is_set():
