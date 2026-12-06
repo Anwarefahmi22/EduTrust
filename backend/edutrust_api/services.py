@@ -1853,19 +1853,26 @@ def run_cleanup_job(user_id: str, roles: list[str], request_id: str | None = Non
             auth_revoked += sum(1 for row in rows if row["was_revoked"])
             if len(rows) < BATCH:
                 break
+    # Readiness §3.4: uploads that were never attached to a verification (a form
+    # filled in and abandoned) are deleted after 48h, files included. Only
+    # unclaimed rows with a live token are touched — never an attached document,
+    # because an approved verification must keep its evidence.
+    purged_uploads = purge_stale_document_uploads(older_than_hours=48)
     summary = {
         "idempotency_keys_expired": idem_total,
         "idempotency_keys_by_status": idem_by_status,
         "stuck_processing_reclaimed": idem_by_status.get("PROCESSING", 0),
         "auth_sessions_expired": auth_total,
         "auth_sessions_revoked_expired": auth_revoked,
+        "purged_document_uploads": purged_uploads["purged_document_uploads"],
     }
     write_event("ADMIN_ACTION", "auth_session", None, actor_user_id=user_id, actor_role=actor_role,
                 request_id=request_id,
                 metadata={"action": "RUN_CLEANUP_JOB", "job": True,
                           "idempotency_keys_expired": idem_total,
                           "stuck_processing_reclaimed": summary["stuck_processing_reclaimed"],
-                          "auth_sessions_expired": auth_total})
+                          "auth_sessions_expired": auth_total,
+                          "purged_document_uploads": summary["purged_document_uploads"]})
     write_security_event("ADMIN_ACCESS", user_id=user_id, severity=2,
                          metadata={"entity": "jobs_cleanup", "request_id": request_id})
     return summary
@@ -4742,6 +4749,254 @@ def _apply_profile_status_after_change(teacher_profile_id: str, changed_type: st
         set_status("REJECTED")
 
 
+# ---------------------------------------------------------------------------
+# Verification documents — real upload/storage (readiness §3.4)
+# ---------------------------------------------------------------------------
+DOCUMENT_TYPES = {
+    "NATIONAL_ID", "PASSPORT", "DEGREE_CERTIFICATE", "TEACHING_LICENSE",
+    "EXPERIENCE_LETTER", "BACKGROUND_CHECK", "SELFIE",
+}
+
+
+def upload_verification_document(teacher_user_id: str, document_type: str,
+                                 content: bytes, declared_mime: str | None = None,
+                                 request_id: str | None = None) -> dict:
+    """PUT the bytes first; the verification submission then links them by token.
+
+    Two-phase on purpose: a teacher filling a form may upload three documents and
+    abandon it, and a verification row that references files which were never
+    stored is exactly the defect this closes. Uploads are unlinked
+    (`verification_id IS NULL`) until a submission claims them, and the cleanup
+    job sweeps the abandoned ones.
+    """
+    from . import document_storage
+
+    dtype = str(document_type or "").strip().upper()
+    if not dtype:
+        raise ApiError("VALIDATION_ERROR", "document_type is required.", 400)
+    if dtype not in DOCUMENT_TYPES:
+        raise ApiError("VALIDATION_ERROR",
+                       f"document_type must be one of {sorted(DOCUMENT_TYPES)}.", 400,
+                       {"field": "document_type"})
+    teacher = fetchone("SELECT id::text FROM edutrust.teacher_profiles WHERE user_id=%s", [teacher_user_id])
+    if not teacher:
+        raise ApiError("FORBIDDEN", "Teacher profile is required.", 403)
+
+    sniffed = document_storage.sniff_mime(content)
+    if declared_mime and sniffed and declared_mime.split(";")[0].strip().lower() != sniffed:
+        # the client's Content-Type is a claim; the magic number is evidence
+        raise ApiError("VALIDATION_ERROR",
+                       "The declared content type does not match the file's actual content.",
+                       400, {"declared": declared_mime, "detected": sniffed})
+
+    storage_key, sha256_hash, size = document_storage.store_upload(content)
+    token = generate_token()
+    row = fetchone(
+        """
+        INSERT INTO edutrust.verification_documents
+          (verification_id, teacher_id, uploaded_by_user_id, document_type, storage_key,
+           sha256_hash, file_mime_type, file_size_bytes, encrypted, status, upload_token_hash)
+        VALUES (NULL, %s, %s, %s, %s, %s, %s, %s, true, 'UPLOADED', %s)
+        RETURNING id::text, document_type, file_mime_type, file_size_bytes, created_at
+        """,
+        [teacher["id"], teacher_user_id, dtype, storage_key, sha256_hash,
+         sniffed, size, hash_token(token)],
+    )
+    write_event("TEACHER_VERIFICATION_SUBMITTED", "verification_document", row["id"],
+                actor_user_id=teacher_user_id, actor_role="TEACHER", request_id=request_id,
+                metadata={"action": "DOCUMENT_UPLOADED", "document_type": dtype,
+                          "size_bytes": size, "mime": sniffed})
+    return {
+        "document_id": row["id"],
+        "document_type": row["document_type"],
+        "upload_token": token,          # returned exactly once
+        "file_mime_type": row["file_mime_type"],
+        "file_size_bytes": row["file_size_bytes"],
+        "sha256_hash": sha256_hash,
+        "created_at": row["created_at"],
+    }
+
+
+def _claim_uploaded_documents(teacher_id: str, teacher_user_id: str, verification_id: str,
+                              doc_rows: list[tuple[str, str]]) -> None:
+    """Link uploaded-but-unclaimed documents to a verification, by token.
+
+    Fails closed: an unknown, already-claimed, expired or wrong-teacher token is
+    a 400, never a silently-created metadata-only row.
+    """
+    from . import document_storage
+
+    for dtype, token in doc_rows:
+        token_hash = hash_token(token)
+        pending = fetchone(
+            """
+            SELECT id::text, teacher_id::text, document_type, storage_key, created_at
+            FROM edutrust.verification_documents
+            WHERE upload_token_hash = %s AND verification_id IS NULL AND deleted_at IS NULL
+            FOR UPDATE
+            """,
+            [token_hash],
+        )
+        if not pending:
+            raise ApiError(
+                "VALIDATION_ERROR",
+                "An upload token is unknown, already used, or its document was deleted. "
+                "Upload the document again.",
+                400,
+                {"field": "documents", "document_type": dtype},
+            )
+        if pending["teacher_id"] != teacher_id:
+            raise ApiError("FORBIDDEN",
+                           "An uploaded document belongs to a different teacher.", 403)
+        # token hygiene: consume it so it can never be replayed onto a second
+        # verification (two verifications pointing at one file would make the
+        # audit trail ambiguous about what was approved)
+        execute(
+            """
+            UPDATE edutrust.verification_documents
+            SET verification_id = %s, uploaded_by_user_id = %s, upload_token_hash = NULL,
+                document_type = %s,
+                file_size_bytes = COALESCE(file_size_bytes, NULL)
+            WHERE id = %s
+            """,
+            [verification_id, teacher_user_id, dtype, pending["id"]],
+        )
+
+
+def account_verification_documents_for_admin(user_id: str, roles: list[str], teacher_id: str,
+                                             request_id: str | None = None) -> dict:
+    """Admin view of a teacher's documents, each with a fresh signed URL.
+
+    This is the fix for the actual defect: the operator who is about to approve
+    an ID can open it. Access is audited at this point (they asked for the
+    handle) and again on every read of the content endpoint.
+    """
+    from . import document_storage
+
+    rows = fetchall(
+        """
+        SELECT d.id::text, d.verification_id::text, d.document_type, d.file_mime_type,
+               d.file_size_bytes, d.sha256_hash, d.status::text, d.created_at,
+               d.access_count, d.last_accessed_at,
+               v.verification_type::text, v.status::text AS verification_status
+        FROM edutrust.verification_documents d
+        LEFT JOIN edutrust.teacher_verifications v ON v.id = d.verification_id
+        WHERE d.teacher_id = %s AND d.deleted_at IS NULL
+        ORDER BY d.created_at DESC
+        """,
+        [teacher_id],
+    )
+    for row in rows:
+        row["signed_url"] = document_storage.sign_document_url(row["id"], teacher_id)
+    write_event("ADMIN_ACTION", "verification_documents", None, actor_user_id=user_id,
+                actor_role="ADMIN" if "ADMIN" in roles else "OPS", request_id=request_id,
+                metadata={"action": "READ_VERIFICATION_DOCUMENTS", "teacher_id": teacher_id,
+                          "count": len(rows)})
+    write_security_event("ADMIN_ACCESS", user_id=user_id, severity=2,
+                         metadata={"entity": "verification_documents",
+                                   "teacher_id": teacher_id, "request_id": request_id})
+    return {"documents": rows}
+
+
+def open_document_content(user_id: str | None, roles: list[str], document_id: str,
+                          expires_at: str | None, sig: str | None,
+                          request_id: str | None = None) -> dict:
+    """Validate the signed URL, authorise, decrypt, and audit. Returns bytes+meta.
+
+    Two ways in, and only two:
+
+    * **A valid signed URL** — self-sufficient, because the whole point is that an
+      operator can paste it into a new tab where no bearer token travels. The
+      signature is bound to (document id, teacher id, purpose, expiry), so it
+      cannot be re-pointed at another document, and it expires in
+      DOCUMENT_URL_TTL_SECONDS (5 min default).
+    * **An authenticated owner** — the teacher who uploaded it, opening their own
+      document, needs no signature.
+
+    Everyone else is refused. A guessed document id gets nothing: without a
+    signature the caller would have to already be the owning teacher.
+    """
+    from . import document_storage
+
+    doc = document_storage.document_row(document_id)
+    if doc is None or doc["deleted_at"] is not None:
+        raise ApiError("RESOURCE_NOT_FOUND", "Document not found.", 404)
+    if doc["verification_id"] is None:
+        raise ApiError("RESOURCE_NOT_FOUND", "Document is not part of a verification.", 404)
+
+    teacher_user_id = document_storage.teacher_user_id_for_document(doc["teacher_id"])
+    is_teacher_owner = user_id is not None and teacher_user_id == user_id
+    signed_ok = False
+    if sig:
+        document_storage.verify_signed_url(document_id, doc["teacher_id"], "download",
+                                           expires_at, sig)
+        signed_ok = True
+
+    if not (signed_ok or is_teacher_owner):
+        # authenticated but not entitled, or anonymous with no signature
+        raise ApiError(
+            "FORBIDDEN" if user_id else "AUTH_REQUIRED",
+            "You do not have permission to open this document." if user_id
+            else "This document needs a signed link. Open it from the admin console.",
+            403 if user_id else 401,
+        )
+
+    content = document_storage.read_document(doc["storage_key"], doc["sha256_hash"])
+    execute(
+        """
+        UPDATE edutrust.verification_documents
+        SET access_count = access_count + 1, last_accessed_at = now()
+        WHERE id = %s
+        """,
+        [document_id],
+    )
+    # DOCUMENT_ACCESS is the security event the schema defined for exactly this
+    # and nothing had ever written one.
+    # DOCUMENT_ACCESS is the security event the schema defined for exactly this
+    # and nothing had ever written one. A signed-URL read by an anonymous caller
+    # (no bearer token) is still fully recorded — the operator who minted the URL
+    # is identified in the ADMIN_ACTION row from the listing endpoint.
+    accessor_role = ("TEACHER" if is_teacher_owner else
+                     ("ADMIN" if "ADMIN" in roles else
+                      ("OPS" if "OPS" in roles else
+                       ("SUPPORT" if "SUPPORT" in roles else "SIGNED_URL"))))
+    write_security_event(
+        "DOCUMENT_ACCESS", user_id=user_id, severity=2,
+        metadata={"document_id": document_id, "teacher_id": doc["teacher_id"],
+                  "verification_id": doc["verification_id"],
+                  "accessor_role": accessor_role,
+                  "signed": signed_ok, "request_id": request_id},
+    )
+    return {"content": content, "mime_type": doc["file_mime_type"],
+            "filename": (doc["storage_key"].rsplit("/", 1)[-1]), "document": doc}
+
+
+def purge_stale_document_uploads(older_than_hours: int = 48) -> dict:
+    """Sweep unclaimed uploads (a form filled in and abandoned). Used by cleanup."""
+    from . import document_storage
+
+    rows = fetchall(
+        """
+        SELECT id::text, storage_key FROM edutrust.verification_documents
+        WHERE verification_id IS NULL AND upload_token_hash IS NOT NULL
+          AND created_at < now() - make_interval(hours => %s)
+        """,
+        [older_than_hours],
+    )
+    for row in rows:
+        document_storage.delete_document_file(row["storage_key"])
+    if rows:
+        execute(
+            """
+            DELETE FROM edutrust.verification_documents
+            WHERE verification_id IS NULL AND upload_token_hash IS NOT NULL
+              AND created_at < now() - make_interval(hours => %s)
+            """,
+            [older_than_hours],
+        )
+    return {"purged_document_uploads": len(rows)}
+
+
 def submit_verification(teacher_user_id: str, data: dict, idempotency_key: str | None, request_id: str | None = None) -> dict:
     import json
     vtype = str(data.get("verification_type") or "").upper()
@@ -4783,16 +5038,11 @@ def submit_verification(teacher_user_id: str, data: dict, idempotency_key: str |
             """,
             [teacher["id"], vtype, json.dumps(metadata or {}, default=str)],
         )
-        for dtype, token in doc_rows:
-            # DEV: metadata + synthetic storage key only (API 8.4; V6). No real storage.
-            fetchone(
-                """
-                INSERT INTO edutrust.verification_documents (verification_id, teacher_id, uploaded_by_user_id, document_type, storage_key, file_mime_type, status)
-                VALUES (%s, %s, %s, %s, %s, 'application/octet-stream', 'UPLOADED')
-                RETURNING id::text, verification_id::text, teacher_id::text, document_type, storage_key, status::text
-                """,
-                [verification["id"], teacher["id"], teacher_user_id, dtype, f"dev-synthetic-{uuid.uuid4().hex}"],
-            )
+        # Readiness §3.4: link the files that were really uploaded. No synthetic
+        # keys — an unclaimed/unknown token is a 400, so a verification can never
+        # reference a document that does not exist.
+        if doc_rows:
+            _claim_uploaded_documents(teacher["id"], teacher_user_id, verification["id"], doc_rows)
         _apply_profile_status_after_change(teacher["id"], vtype, None)
         write_event(
             "TEACHER_VERIFICATION_SUBMITTED", "teacher_verification", verification["id"],
@@ -4806,15 +5056,31 @@ def submit_verification(teacher_user_id: str, data: dict, idempotency_key: str |
     return response
 
 
-def verification_documents(verification_id: str) -> list[dict]:
-    return fetchall(
+def verification_documents(verification_id: str, *, with_urls_for_user: str | None = None) -> list[dict]:
+    """Documents attached to a verification.
+
+    `storage_key` is deliberately NOT exposed: clients address a document by its
+    id + a signed URL, so the storage layout stays private. When
+    `with_urls_for_user` is given, each row carries a fresh signed URL the caller
+    can open (the teacher viewing their own submission).
+    """
+    from . import document_storage
+
+    rows = fetchall(
         """
-        SELECT id::text, verification_id::text, teacher_id::text, document_type, storage_key, sha256_hash,
-               file_mime_type, file_size_bytes, encrypted, status::text, created_at
-        FROM edutrust.verification_documents WHERE verification_id=%s ORDER BY created_at, id
+        SELECT id::text, verification_id::text, teacher_id::text, document_type, sha256_hash,
+               file_mime_type, file_size_bytes, encrypted, status::text, created_at,
+               access_count, verified_at
+        FROM edutrust.verification_documents
+        WHERE verification_id=%s AND deleted_at IS NULL
+        ORDER BY created_at, id
         """,
         [verification_id],
-    )
+        )
+    for row in rows:
+        if with_urls_for_user is not None:
+            row["signed_url"] = document_storage.sign_document_url(row["id"], row["teacher_id"])
+    return rows
 
 
 def _decode_metadata(row: dict) -> dict:

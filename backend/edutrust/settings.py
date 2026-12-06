@@ -51,6 +51,27 @@ REAL_PAYOUT_ENABLED = os.getenv("REAL_PAYOUT_ENABLED", "false").lower() == "true
 BOOKING_HOLD_DURATION_SECONDS = int(os.getenv("BOOKING_HOLD_DURATION_SECONDS", "600"))
 
 # ---------------------------------------------------------------------------
+# Verification document storage (readiness §3.4)
+# ---------------------------------------------------------------------------
+# Files live OUTSIDE the repo and are never served by the web tier. The app
+# decrypts and streams; the storage root must not be a static mount.
+DOCUMENT_STORAGE_DRIVER = os.getenv("DOCUMENT_STORAGE_DRIVER", "local")
+DOCUMENT_STORAGE_ROOT = os.getenv("DOCUMENT_STORAGE_ROOT", ".documents")
+# Encryption key for documents at rest. Required in a deployed environment —
+# a DEV fallback derived from SECRET_KEY keeps local uploads readable across
+# restarts. Generate with: python -c "import secrets;print(secrets.token_urlsafe(48))"
+DOCUMENT_STORAGE_KEY = os.getenv("DOCUMENT_STORAGE_KEY", "")
+# Signing key for time-limited document URLs (falls back to SECRET_KEY with a
+# domain-separated derivation so a URL key cannot forge JWTs).
+DOCUMENT_URL_SECRET = os.getenv("DOCUMENT_URL_SECRET", "")
+DOCUMENT_URL_TTL_SECONDS = int(os.getenv("DOCUMENT_URL_TTL_SECONDS", "300"))
+DOCUMENT_MAX_BYTES = int(os.getenv("DOCUMENT_MAX_BYTES", str(8 * 1024 * 1024)))
+# Django refuses to even read a raw request body above this limit, which would
+# 500 *before* the upload handler could return a clean error. Keep it above
+# DOCUMENT_MAX_BYTES so an oversized upload gets our VALIDATION_ERROR instead.
+DATA_UPLOAD_MAX_MEMORY_SIZE = DOCUMENT_MAX_BYTES + (1024 * 1024)
+
+# ---------------------------------------------------------------------------
 # R21 task scheduler
 # ---------------------------------------------------------------------------
 # SCHEDULER_ENABLED mirrors "is a `manage.py run_scheduler` process deployed".

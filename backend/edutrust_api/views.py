@@ -685,6 +685,84 @@ def teacher_verifications(request):
     return Response({"data": list_verifications_for_teacher(request.user.id), "request_id": getattr(request, "request_id", None)})
 
 
+# ---------------------------------------------------------------------------
+# Verification document upload / access (readiness §3.4)
+# ---------------------------------------------------------------------------
+@api_view(["POST"])
+@require_roles("TEACHER")
+def teacher_document_upload(request):
+    """POST /teachers/verifications/documents — raw bytes in, one-time token out.
+
+    Raw body (not multipart) keeps the contract simple for a Next.js client and
+    avoids a parser dependency; the mime type is sniffed from the bytes anyway,
+    so a client-supplied Content-Type can only be *wrong*, never trusted.
+    """
+    from .services import upload_verification_document
+
+    document_type = request.query_params.get("document_type") or (request.data or {}).get("document_type")
+    content = request.body or b""
+    if not content:
+        raise ApiError("VALIDATION_ERROR", "The request body must contain the file bytes.", 400)
+    data = upload_verification_document(
+        request.user.id,
+        document_type,
+        content,
+        declared_mime=request.META.get("CONTENT_TYPE"),
+        request_id=getattr(request, "request_id", None),
+    )
+    return Response({"data": data, "request_id": getattr(request, "request_id", None)}, status=201)
+
+
+@api_view(["GET"])
+@require_roles("ADMIN", "OPS", "SUPPORT")
+def admin_teacher_documents(request, teacher_id: str):
+    """GET /admin/teachers/:id/documents — every document + a signed URL each."""
+    from .services import account_verification_documents_for_admin
+
+    data = account_verification_documents_for_admin(
+        request.user.id, request.user.roles, teacher_id,
+        request_id=getattr(request, "request_id", None),
+    )
+    return Response({"data": data, "request_id": getattr(request, "request_id", None)})
+
+
+@api_view(["GET"])
+@permission_classes([])
+def document_content(request, document_id: str):
+    """GET /documents/:id/content?expires=…&sig=…
+
+    Authentication is OPTIONAL but honoured: the default JWT authenticator still
+    runs, so a teacher with a bearer token is identified as the owner. A request
+    with no Authorization header must not 401 at this layer — the signed URL *is*
+    the credential, which is the whole point of linking a temporary handle into a
+    new tab. Entitlement is decided inside the service, not here.
+
+    (Note: `@authentication_classes([])` would disable the JWT class, silently
+    turning every owner request into an anonymous one — the owner path only works
+    because the authenticator stays enabled.)
+    """
+    from .services import open_document_content
+
+    # Authentication is optional: a valid signature is itself the credential.
+    user = getattr(request, "user", None)
+    authenticated = bool(user and getattr(user, "is_authenticated", False))
+    result = open_document_content(
+        user.id if authenticated else None,
+        getattr(user, "roles", []) if authenticated else [],
+        document_id,
+        request.query_params.get("expires"), request.query_params.get("sig"),
+        request_id=getattr(request, "request_id", None),
+    )
+    from django.http import HttpResponse
+
+    response = HttpResponse(result["content"], content_type=result["mime_type"] or "application/octet-stream")
+    # these are private identity documents: never cache them anywhere
+    response["Cache-Control"] = "no-store, no-cache, must-revalidate, private"
+    response["X-Content-Type-Options"] = "nosniff"
+    response["Content-Disposition"] = f'inline; filename="{result["filename"]}"'
+    return response
+
+
 @api_view(["GET"])
 @require_roles("OPS", "ADMIN")
 def admin_teachers_pending_verification(request):

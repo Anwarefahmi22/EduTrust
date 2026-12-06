@@ -77,6 +77,9 @@ export default function AdminConsole() {
   // verification
   const [pendingTeachers, setPendingTeachers] = useState<any[]>([])
   const [verifDetail, setVerifDetail] = useState<any | null>(null)
+  // Readiness §3.4: the documents behind the verification being reviewed
+  const [verifDocs, setVerifDocs] = useState<any[]>([])
+  const [verifDocsBusy, setVerifDocsBusy] = useState(false)
   const [verifNote, setVerifNote] = useState('')
   const [verifResult, setVerifResult] = useState('')
 
@@ -211,7 +214,21 @@ export default function AdminConsole() {
       const res: any = await call(`/api/v1/admin/teachers/${teacherId}/verifications`)
       setVerifDetail({ teacher_id: teacherId, ...(res.data || {}) })
       setVerifNote('')
+      setVerifDocs([])
+      await loadVerifDocs(teacherId)
     } catch (e: any) { push(`Verification detail rejected: ${e.message}`) }
+  }
+
+  // Documents get their own call because it mints signed URLs (audited). If it
+  // fails the review panel still opens — an operator can approve a verification
+  // with no documents attached, but not one whose documents they cannot see.
+  async function loadVerifDocs(teacherId: string) {
+    setVerifDocsBusy(true)
+    try {
+      const res: any = await call(`/api/v1/admin/teachers/${teacherId}/documents`)
+      setVerifDocs(res.data?.documents || [])
+    } catch (e: any) { push(`Documents rejected: ${e.message}`) }
+    finally { setVerifDocsBusy(false) }
   }
 
   async function decideVerification(decision: 'verify' | 'reject') {
@@ -752,6 +769,48 @@ export default function AdminConsole() {
                 ))}
               </ul>
             )}
+            <div style={{ marginTop: 14 }}>
+              <div className="row" style={{ alignItems: 'baseline' }}>
+                <b style={{ fontSize: 14 }}>Documents</b>
+                <button className="btn-sm" disabled={verifDocsBusy}
+                  onClick={() => loadVerifDocs(verifDetail.teacher_id)}>
+                  {verifDocsBusy ? 'Loading…' : 'Refresh links'}
+                </button>
+              </div>
+              <p className="small muted" style={{ marginTop: 4 }}>
+                Opening a document is logged (DOCUMENT_ACCESS) and links expire after 5 minutes.
+              </p>
+              {verifDocs.length === 0
+                ? (
+                  <div className="notice warning" style={{ marginTop: 8 }}>
+                    <span>
+                      <b>No document attached.</b> You are approving a claim with no evidence — only do this if the
+                      teacher verified identity some other way.
+                    </span>
+                  </div>
+                )
+                : (
+                  <ul className="list">
+                    {verifDocs.map((d) => (
+                      <li key={d.id}>
+                        <span>
+                          <b>{String(d.document_type).replace(/_/g, ' ').toLowerCase()}</b>{' '}
+                          <span className="small muted">
+                            {d.file_mime_type} · {d.file_size_bytes ? `${Math.round(d.file_size_bytes / 1024)} KB` : 'size unknown'}
+                            {d.verification_type ? ` · ${String(d.verification_type).replace(/_/g, ' ')}` : ''}
+                            {d.access_count > 0 ? ` · opened ${d.access_count}×` : ''}
+                          </span>
+                        </span>
+                        <span className="badge plain">{d.status}</span>
+                        <a className="btn-sm" href={d.signed_url?.url} target="_blank" rel="noopener noreferrer"
+                          style={{ textDecoration: 'none', marginLeft: 8 }}>
+                          Open
+                        </a>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+            </div>
             <div className="field" style={{ marginTop: 12 }}>
               <label htmlFor="v-note">Reviewer note / rejection reason</label>
               <input id="v-note" value={verifNote} onChange={(e) => setVerifNote(e.target.value)} placeholder="Required for a rejection" />

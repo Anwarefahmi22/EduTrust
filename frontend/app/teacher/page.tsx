@@ -1,7 +1,7 @@
 'use client'
 import Link from 'next/link'
 import { useCallback, useEffect, useMemo, useState } from 'react'
-import { apiGet, apiPatch, apiPost, apiRequest } from '../../lib/api'
+import { apiGet, apiPatch, apiPost, apiRequest, apiUpload } from '../../lib/api'
 import {
   NOTIFICATION_ICON,
   attachSession,
@@ -105,7 +105,10 @@ export default function TeacherConsole() {
   const [verifType, setVerifType] = useState('IDENTITY')
   const [verifInstitution, setVerifInstitution] = useState('')
   const [verifGradYear, setVerifGradYear] = useState('')
-  const [verifDocType, setVerifDocType] = useState('')
+  const [verifDocType, setVerifDocType] = useState('NATIONAL_ID')
+  // documents uploaded in this session, linked to the verification on submit
+  const [verifUploads, setVerifUploads] = useState<{ document_type: string; upload_token: string; name: string; size: number }[]>([])
+  const [uploadBusy, setUploadBusy] = useState(false)
   const [myVerifs, setMyVerifs] = useState<any[]>([])
   const [verifResult, setVerifResult] = useState('')
   const [notifications, setNotifications] = useState<any[]>([])
@@ -481,16 +484,39 @@ export default function TeacherConsole() {
     } catch (e: any) { push(`Payout rejected: ${e.message}`) }
   }
 
+  async function uploadVerificationDocument(file: File) {
+    if (!token) return
+    setUploadBusy(true)
+    try {
+      const res: any = await apiUpload(
+        `/api/v1/teachers/verifications/documents?document_type=${encodeURIComponent(verifDocType)}`,
+        file,
+        token,
+      )
+      const d = res.data
+      setVerifUploads((prev) => [...prev, {
+        document_type: d.document_type,
+        upload_token: d.upload_token,
+        name: file.name,
+        size: d.file_size_bytes,
+      }])
+      setVerifResult(`Uploaded ${file.name} (${Math.round(d.file_size_bytes / 1024)} KB, ${d.file_mime_type}). Submit the verification to attach it.`)
+    } catch (e: any) {
+      setVerifResult(`Upload rejected: ${e.message}`)
+    } finally { setUploadBusy(false) }
+  }
+
   async function submitVerification() {
     const metadata: any = {}
     if (verifInstitution.trim()) metadata.institution = verifInstitution.trim()
     if (verifGradYear.trim()) metadata.graduation_year = Number(verifGradYear) || null
-    const documents = verifDocType.trim()
-      ? [{ document_type: verifDocType.trim(), upload_token: `dev-upload-${crypto.randomUUID()}` }]
-      : []
+    // Real uploads only: the API rejects an unknown/already-used token, so a
+    // verification can never reference a document that was not stored.
+    const documents = verifUploads.map((u) => ({ document_type: u.document_type, upload_token: u.upload_token }))
     try {
       const res: any = await apiPost('/api/v1/teachers/verifications', { verification_type: verifType, documents, metadata }, token, `verif-${crypto.randomUUID()}`)
       setVerifResult(`Submitted — profile verification status: ${res.data.profile_verification_status}`)
+      setVerifUploads([])
       await loadMyVerifs()
     } catch (e: any) { setVerifResult(`Submission rejected: ${e.message}`) }
   }
@@ -1089,8 +1115,9 @@ export default function TeacherConsole() {
           </div>
         </div>
         <p className="card-sub">
-          Identity and qualification checks are what put the “verified” badge on your public profile. Documents are
-          metadata-only in this DEV environment — no real upload happens.
+          Identity and qualification checks are what put the “verified” badge on your public profile. Upload a
+          photo or PDF of each document — it is stored encrypted, and only the reviewer you are matched with can
+          open it through a short-lived signed link. Accepted: JPEG, PNG, WebP, PDF up to 8 MB.
         </p>
         <div className="grid-2">
           <div className="stack">
@@ -1109,9 +1136,44 @@ export default function TeacherConsole() {
               <input id="v-year" value={verifGradYear} onChange={(e) => setVerifGradYear(e.target.value)} placeholder="2019" />
             </div>
             <div className="field">
-              <label htmlFor="v-doc">Document type (optional)</label>
-              <input id="v-doc" value={verifDocType} onChange={(e) => setVerifDocType(e.target.value)} placeholder="degree_certificate" />
+              <label htmlFor="v-doc">Document type</label>
+              <select id="v-doc" value={verifDocType} onChange={(e) => setVerifDocType(e.target.value)}>
+                {['NATIONAL_ID', 'PASSPORT', 'DEGREE_CERTIFICATE', 'TEACHING_LICENSE', 'EXPERIENCE_LETTER', 'BACKGROUND_CHECK', 'SELFIE'].map((t) => (
+                  <option key={t} value={t}>{t.replace(/_/g, ' ').toLowerCase()}</option>
+                ))}
+              </select>
             </div>
+            <div className="field">
+              <label htmlFor="v-file">Upload document</label>
+              <input
+                id="v-file"
+                type="file"
+                accept="image/jpeg,image/png,image/webp,application/pdf"
+                disabled={!token || uploadBusy}
+                onChange={(e) => {
+                  const f = e.target.files?.[0]
+                  if (f) uploadVerificationDocument(f)
+                  e.target.value = ''
+                }}
+              />
+              <span className="small muted">
+                {uploadBusy ? 'Uploading…' : 'Choose a JPEG, PNG, WebP or PDF (max 8 MB).'}
+              </span>
+            </div>
+            {verifUploads.length > 0 && (
+              <ul className="list">
+                {verifUploads.map((u, i) => (
+                  <li key={i} className="small">
+                    <span className="badge success">uploaded</span>{' '}
+                    {u.document_type.replace(/_/g, ' ').toLowerCase()} — {u.name} ({Math.round(u.size / 1024)} KB)
+                    <button className="btn-ghost btn-sm" style={{ marginLeft: 8 }}
+                      onClick={() => setVerifUploads((prev) => prev.filter((_, j) => j !== i))}>
+                      Remove
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            )}
             <button className="primary" onClick={submitVerification} disabled={!token}>Submit for review</button>
             {verifResult && <p className="hint">{verifResult}</p>}
           </div>

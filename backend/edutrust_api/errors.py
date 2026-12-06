@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+from django.core.exceptions import RequestDataTooBig
 from django.db import IntegrityError, DatabaseError
 from rest_framework.exceptions import AuthenticationFailed
 from rest_framework.views import exception_handler as drf_exception_handler
@@ -34,6 +35,16 @@ def exception_handler(exc, context):
         if "is not available" in text or "duplicate key value" in text or "conflicts with existing" in text:
             return error_response(request, "BOOKING_SLOT_UNAVAILABLE", "The selected slot is no longer available.", 409)
         return error_response(request, "DATABASE_ERROR", "A database operation failed.", 500)
+    if isinstance(exc, RequestDataTooBig):
+        # Raised by Django before the view runs. Without this it escapes as an
+        # unhandled 500, which is both wrong and unhelpful to a client that just
+        # needs to know the file is too large.
+        return error_response(
+            request, "PAYLOAD_TOO_LARGE",
+            "The uploaded file exceeds the maximum allowed size.", 413,
+            {"max_bytes": getattr(__import__("django.conf", fromlist=["settings"]).settings,
+                                  "DOCUMENT_MAX_BYTES", None)},
+        )
     if isinstance(exc, AuthenticationFailed):
         # Preserve the specific auth-failure code (USER_SUSPENDED,
         # SESSION_REVOKED, TOKEN_EXPIRED, INVALID_TOKEN, ...) instead of

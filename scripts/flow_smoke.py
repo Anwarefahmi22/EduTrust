@@ -75,6 +75,29 @@ def http(method: str, url: str, body: dict | None = None, token: str | None = No
         return 0, {"error": str(exc)}
 
 
+def http_raw(url: str, data: bytes, content_type: str, token: str | None = None,
+             text: bool = False):
+    """Send raw bytes (document upload). `http()` always JSON-encodes."""
+    req = urllib.request.Request(url, data=data, method="POST")
+    req.add_header("Content-Type", content_type)
+    if token:
+        req.add_header("Authorization", f"Bearer {token}")
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            raw = resp.read()
+            if text:
+                return resp.status, raw, dict(resp.headers)
+            return resp.status, (json.loads(raw.decode("utf-8")) if raw else {}), dict(resp.headers)
+    except urllib.error.HTTPError as exc:
+        raw = exc.read().decode("utf-8", "replace")
+        try:
+            return exc.code, json.loads(raw), {}
+        except json.JSONDecodeError:
+            return exc.code, {"raw": raw}, {}
+    except Exception as exc:  # noqa: BLE001
+        return 0, {"error": str(exc)}, {}
+
+
 def api(path: str) -> str:
     return f"{API}/api/v1{path}"
 
@@ -86,6 +109,25 @@ def key(prefix: str) -> str:
 # ---------------------------------------------------------------------------
 # 0. availability
 # ---------------------------------------------------------------------------
+# 1x1 PNG — a real image so the API's magic-number sniffing accepts it
+PNG_1PX = bytes.fromhex(
+    "89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c489"
+    "0000000a49444154789c63000100000500010d0a2db40000000049454e44ae426082"
+)
+
+
+def _fetch_signed(url: str):
+    """GET a document URL with no Authorization header (signature is the credential)."""
+    req = urllib.request.Request(url, method="GET")
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            return resp.status, resp.read(), dict(resp.headers)
+    except urllib.error.HTTPError as exc:
+        return exc.code, exc.read(), dict(exc.headers)
+    except Exception as exc:  # noqa: BLE001
+        return 0, str(exc).encode(), {}
+
+
 def preflight() -> bool:
     print("\n[0] preflight")
     status, payload = http("GET", api("/taxonomy"))
@@ -125,12 +167,30 @@ def seed_supply() -> dict:
         return out
     teacher_token = body["data"]["access_token"]
 
+    # Readiness §3.4: a document must be really uploaded before a submission can
+    # reference it. This is the teacher's side of the chain.
+    status, body, _ = http_raw(api("/teachers/verifications/documents?document_type=NATIONAL_ID"),
+                               PNG_1PX, "image/png", token=teacher_token)
+    upload_ok = check(status == 201, "teacher uploaded a verification document", str(body)[:200])
+    upload_token = (body.get("data") or {}).get("upload_token") if upload_ok else None
+    out["document_id"] = (body.get("data") or {}).get("document_id")
+    out["document_bytes"] = PNG_1PX
+    check(bool(upload_token), "upload returns a one-time token")
+    check((body.get("data") or {}).get("file_mime_type") == "image/png",
+          "upload sniffed the real content type from the bytes")
+
     status, body = http("POST", api("/teachers/verifications"), {
         "verification_type": "IDENTITY",
-        "documents": [{"document_type": "national_id", "upload_token": f"dev-{uuid.uuid4()}"}],
+        "documents": ([{"document_type": "NATIONAL_ID", "upload_token": upload_token}]
+                      if upload_token else []),
         "metadata": {"institution": "Smoke"},
     }, token=teacher_token, idempotency_key=key("verif"))
     check(status in (200, 201), "teacher submitted identity verification", str(body)[:200])
+    docs = ((body.get("data") or {}).get("verification") or {}).get("documents") or []
+    check(bool(docs) and docs[0].get("file_size_bytes") == len(PNG_1PX),
+          "submitted verification is linked to the real stored file")
+    check(bool(docs) and "storage_key" not in docs[0],
+          "the storage key is never exposed to the client")
 
     # taxonomy — the migration chain ships no seed data, so the smoke run
     # inserts one subject + one level itself (same pattern as the e2e suites).
@@ -455,6 +515,32 @@ def flow_ops(out: dict) -> None:
     ):
         status, body = http("GET", api(path), token=admin)
         check(status == 200, f"{label} readable (HTTP {status})", str(body)[:140])
+
+    # ---- Readiness §3.4: the operator can actually open the document
+    teacher_id = out.get("teacher_id")
+    status, body = http("GET", api(f"/admin/teachers/{teacher_id}/documents"), token=admin)
+    docs = (body.get("data") or {}).get("documents") or []
+    check(status == 200, "operator can list the teacher's documents (HTTP %s)" % status, str(body)[:140])
+    check(len(docs) >= 1, "the uploaded document is visible to the operator")
+    if docs:
+        signed = (docs[0].get("signed_url") or {}).get("url")
+        check(bool(signed), "the listing issues a signed URL")
+        # fetched with NO bearer token: the signature alone is the credential,
+        # which is the whole point of a short-lived link
+        status, raw, headers = _fetch_signed(API + signed)
+        check(status == 200, "signed URL opens without a bearer token (HTTP %s)" % status)
+        check(raw == out.get("document_bytes"), "the served bytes are byte-identical to the upload")
+        check("no-store" in (headers.get("Cache-Control") or ""), "document responses are not cacheable")
+        # re-read AFTER opening: the count on the listing snapshot above predates it
+        status, body2 = http("GET", api(f"/admin/teachers/{teacher_id}/documents"), token=admin)
+        after = next((d for d in (body2.get("data") or {}).get("documents") or []
+                      if d.get("id") == docs[0].get("id")), {})
+        check((after.get("access_count") or 0) >= 1,
+              "opening the document increments its access count")
+
+        tampered = API + signed.replace("sig=", "sig=0")
+        status_bad, _, _ = _fetch_signed(tampered)
+        check(status_bad == 401, "a tampered signature is refused (HTTP %s)" % status_bad)
 
     status, body = http("GET", api(f"/admin/payments/{out.get('payment_id')}"), token=admin)
     detail = body.get("data", {})

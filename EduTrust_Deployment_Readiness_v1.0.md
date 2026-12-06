@@ -82,13 +82,46 @@ Approved policy is in-app only (OPS-POL-009): `status` moves `PENDING →
 DELIVERED` via the manual worker. No email/SMS/push, so users only see
 notifications inside the console, and only when they are logged in.
 
-### 3.4 Verification documents — metadata only
+### 3.4 Verification documents — **implemented** (was: metadata only)
 
-`POST /teachers/verifications` accepts document metadata with a synthetic
-`upload_token`; there is no file storage, no upload endpoint and no signed-URL
-document access. An operator approving "identity verified" is approving a claim
-recorded in the database, not an artefact they can open. **This undermines the
-platform's core trust promise** until real document storage exists.
+**Fixed.** Originally `POST /teachers/verifications` stored a synthetic
+`upload_token` string: no bytes, no upload endpoint, no way to open anything, so
+"identity verified" attested to a database row.
+
+Now:
+
+- `POST /teachers/verifications/documents` stores the real file and returns a
+  **one-time upload token**; the verification submission claims it, so a
+  verification can never reference a document that was not stored. Unknown,
+  reused, expired or another-teacher's tokens are rejected.
+- Files are written **encrypted** under `DOCUMENT_STORAGE_ROOT` (outside the
+  repo, outside the web tree), atomically (temp file + rename), with the sha256
+  of the plaintext recorded and re-verified on every read.
+- The type is **sniffed from the bytes** (JPEG/PNG/WebP/PDF), not trusted from
+  the client's `Content-Type`, and capped at 8 MB (`DOCUMENT_MAX_BYTES`).
+- An operator reviewing a teacher gets `GET /admin/teachers/:id/documents`,
+  which issues a **short-lived signed URL** (5 min) per document; the console
+  shows an Open link and warns when a submission has no document at all.
+- Every open writes a `DOCUMENT_ACCESS` security event — the type the schema
+  defined but nothing had ever emitted — and increments the row's access count.
+- Abandoned uploads (never submitted) are swept after 48h by the existing
+  cleanup job, file included.
+
+Remaining limits, stated plainly:
+
+- **Encryption is bespoke, not AES-GCM.** With no `cryptography` dependency
+  available, the envelope is an HMAC-SHA256 keystream plus an encrypt-then-MAC
+  tag (`EDD1`). It makes a stolen disk image or a misconfigured static mount
+  yield nothing readable, and it is isolated behind `encrypt_document` /
+  `decrypt_document` so swapping in `cryptography`'s `AESGCM` touches nothing
+  else. **A security review should require that swap before launch.**
+- **Local driver only.** `DOCUMENT_STORAGE_DRIVER=s3` is deliberately not
+  implemented (no client dependency, no bucket to test). Single-node storage
+  means the root must be on durable, backed-up volume.
+- **No virus scanning.** Files are accepted on type and size; there is no
+  malware scan. Add ClamAV or a scanning service before real traffic.
+- **No colour/EXIF stripping** on images — a teacher's photo may carry GPS
+  metadata. Worth stripping at upload before launch.
 
 ### 3.5 Operational triggers — no scheduler
 
@@ -167,9 +200,20 @@ and any of the four routes or the `/api` proxy failing.
 | Deployment hardening | **added in this round** (fails fast on DEV secrets, TLS defaults) |
 | Real payments | **missing — blocks revenue** |
 | Real payouts | **missing** |
-| Document upload/verification artefacts | **missing — weakens the trust promise** |
-| Scheduled jobs | **missing — manual only** |
+| Document upload/verification artefacts | **implemented** (encrypted storage + signed URLs; see §3.4 for the remaining caveats) |
+| Scheduled jobs | **implemented** (PR #4: `run_scheduler` + heartbeat gate) |
 
 **Do not open this to real families and teachers yet.** It is a complete,
-honest demo/staging system; the payment rail, payout rail, document storage and
-job scheduler are the four workstreams that stand between it and launch.
+honest demo/staging system. Of the four original workstreams, document storage
+and the job scheduler are now done; **the payment rail and the payout rail
+remain**, and they are the ones that block revenue.
+
+Revised launch blockers, in order:
+
+1. **Real payment provider** (CIB/EDAHABIA or an aggregator): client, webhook
+   receiver, signature verification. Without it every booking dead-ends at
+   `PAYMENT_PENDING`.
+2. **Real payouts** — teachers cannot be paid.
+3. **Security review of document encryption** (§3.4) plus malware scanning and
+   EXIF stripping.
+4. Operational: database backups, per-job `statement_timeout`, and a CI pipeline.

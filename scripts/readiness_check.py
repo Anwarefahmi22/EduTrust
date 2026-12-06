@@ -102,6 +102,7 @@ def check_config() -> None:
     if "localhost" in getattr(settings, "ALLOWED_HOSTS", []) and deployed:
         warn("ALLOWED_HOSTS still lists localhost in a deployed environment")
     check_scheduler_config(deployed)
+    check_document_storage(deployed)
 
 
 def check_scheduler_config(deployed: bool) -> None:
@@ -149,6 +150,62 @@ def check_scheduler_config(deployed: bool) -> None:
               f"{job['consecutive_failures']} failures — {job['last_error']}")
     if heartbeat["healthy"]:
         ok(f"scheduler heartbeat healthy ({heartbeat['enabled_jobs']} enabled job(s) on cadence)")
+
+
+def check_document_storage(deployed: bool) -> None:
+    """Verification-document storage (readiness §3.4).
+
+    Section 3.4 used to read "metadata only — an operator approves a claim they
+    cannot open". That is now real: uploads are stored encrypted on disk and
+    opened through short-lived signed URLs. The gate checks the parts a
+    deployment can silently get wrong.
+    """
+    from pathlib import Path
+
+    from django.conf import settings
+
+    driver = getattr(settings, "DOCUMENT_STORAGE_DRIVER", "local")
+    if driver != "local":
+        block(f"DOCUMENT_STORAGE_DRIVER={driver} is not implemented — only 'local' exists")
+        return
+
+    root = Path(getattr(settings, "DOCUMENT_STORAGE_ROOT", ".documents"))
+    if not root.is_absolute():
+        root = Path(settings.PROJECT_ROOT) / root
+    # A storage root inside the web-served tree would expose identity documents
+    # to anyone who can guess a filename, encryption or not.
+    frontend = Path(settings.PROJECT_ROOT) / "frontend"
+    if frontend in root.parents or root == frontend:
+        block(f"DOCUMENT_STORAGE_ROOT ({root}) is inside the web-served frontend tree")
+    elif (Path(settings.PROJECT_ROOT) / "frontend" / "public") in (root, *root.parents):
+        block(f"DOCUMENT_STORAGE_ROOT ({root}) is inside frontend/public")
+    else:
+        ok(f"document storage root is outside the web tree ({root})")
+
+    try:
+        root.mkdir(parents=True, exist_ok=True)
+        probe = root / ".readiness-probe"
+        probe.write_bytes(b"probe")
+        probe.unlink()
+        ok("document storage root is writable")
+    except OSError as exc:
+        (block if deployed else warn)(f"document storage root is not writable: {exc}")
+
+    if not getattr(settings, "DOCUMENT_STORAGE_KEY", ""):
+        (block if deployed else warn)(
+            "DOCUMENT_STORAGE_KEY is unset — uploads fall back to a key derived "
+            "from SECRET_KEY (DEV only); production refuses to encrypt"
+        )
+    else:
+        ok("document encryption key is configured")
+
+    if not getattr(settings, "DOCUMENT_URL_SECRET", ""):
+        (warn if deployed else ok)(
+            "DOCUMENT_URL_SECRET unset — signed URLs derive from SECRET_KEY with a "
+            "domain-separated key (acceptable; set it to separate the two secrets)"
+        )
+    ok(f"document links expire after {getattr(settings, 'DOCUMENT_URL_TTL_SECONDS', '?')}s; "
+       f"max upload {getattr(settings, 'DOCUMENT_MAX_BYTES', 0) // (1024 * 1024)} MB")
 
 
 # ---------------------------------------------------------------------------
