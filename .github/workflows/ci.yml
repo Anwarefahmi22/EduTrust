@@ -1,0 +1,368 @@
+name: CI
+
+# Every PR, and every push to main. A push to main is exactly the case where a
+# merge can land code nobody re-tested against a clean database, so main gets
+# the same treatment as a PR rather than a lighter one.
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+# Supersede in-flight runs for the same ref: a new push makes the old result
+# irrelevant, and this suite takes ~16 minutes.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  # CI runs as APP_ENV=ci, which settings.py treats as NOT deployed: DEBUG and
+  # the mock payment provider are allowed and the production secret guard does
+  # not fire. That is deliberate — this is not a production smoke test. The
+  # readiness job runs a second pass with APP_ENV=production to prove that guard
+  # still refuses weak secrets.
+  APP_ENV: ci
+  DEBUG: "false"
+  DJANGO_SETTINGS_MODULE: edutrust.settings
+  SECRET_KEY: ci-only-secret-key-not-used-anywhere-real-000000
+  JWT_SECRET: ci-only-jwt-secret-not-used-anywhere-real-000000
+  MOCK_PAYMENT_PROVIDER_ENABLED: "true"
+  REAL_PAYMENT_ENABLED: "false"
+  REAL_PAYOUT_ENABLED: "false"
+  ALLOWED_HOSTS: localhost,127.0.0.1,0.0.0.0
+
+jobs:
+  # ---------------------------------------------------------------------------
+  # The test suite, and the migration ledger properties it depends on.
+  # ---------------------------------------------------------------------------
+  backend:
+    name: Backend (pytest + migration ledger)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    services:
+      postgres:
+        # Pinned major: a surprise PostgreSQL upgrade must not silently change
+        # what CI proves.
+        image: postgres:16
+        env:
+          POSTGRES_USER: edutrust
+          POSTGRES_PASSWORD: edutrust
+          POSTGRES_DB: edutrust_ci
+        ports:
+          - 5432:5432
+        # Without this the first psql call races the server's startup and fails
+        # intermittently — the classic flaky-CI cause.
+        options: >-
+          --health-cmd "pg_isready -U edutrust -d edutrust_ci"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+
+    env:
+      DATABASE_URL: postgresql://edutrust:edutrust@localhost:5432/edutrust_ci
+      PYTHONPATH: ${{ github.workspace }}/backend:${{ github.workspace }}
+      DOCUMENT_STORAGE_ROOT: ${{ github.workspace }}/.documents-ci
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: backend/requirements.txt
+
+      - name: Install Python dependencies
+        run: pip install -r backend/requirements.txt
+
+      # Runs before the suite: if the ledger cannot be trusted then a green test
+      # run means nothing, because the tests run against whatever schema the
+      # chain happened to produce. It works in its own scratch database, so it
+      # leaves the job's database untouched — hence the next step.
+      - name: Migration ledger check
+        run: bash scripts/check_migration_ledger.sh
+
+      # The ledger check proves the chain is honest; this actually builds the
+      # schema the tests need. Skipping it fails all 531 tests with
+      # `relation "edutrust.security_events" does not exist`.
+      - name: Apply migrations
+        run: python scripts/run_migrations.py
+
+      # The suite depends on execution order in at least one place (a listing
+      # fetched before an open shows the pre-open count). Keep it deterministic;
+      # FLOW_SMOKE covers ordering explicitly.
+      - name: pytest
+        env:
+          PYTEST_DISABLE_PLUGIN_AUTOLOAD: "1"
+        run: |
+          set +e
+          python -m pytest -q tests 2>&1 | tee pytest.log
+          code=${PIPESTATUS[0]}
+          set -e
+          if [ "$code" -ne 0 ]; then
+            # Surface the failure summary as a check annotation. The full log is
+            # only visible to someone with repository access; an annotation is
+            # visible wherever the check is shown, which is what makes a red X
+            # diagnosable.
+            echo "::error::pytest exited $code — summary follows"
+            grep -E '^(FAILED|ERROR)' pytest.log | head -25 | while read -r line; do
+              echo "::error::$line"
+            done
+            tail -30 pytest.log | while read -r line; do
+              echo "::error::log | $line"
+            done
+          fi
+          exit "$code"
+
+  # ---------------------------------------------------------------------------
+  # FLOW_SMOKE: the real user flows against a running API and web server.
+  # ---------------------------------------------------------------------------
+  flow-smoke:
+    name: FLOW_SMOKE (live flows)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: edutrust
+          POSTGRES_PASSWORD: edutrust
+          POSTGRES_DB: edutrust_ci
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U edutrust -d edutrust_ci"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+
+    env:
+      DATABASE_URL: postgresql://edutrust:edutrust@localhost:5432/edutrust_ci
+      PYTHONPATH: ${{ github.workspace }}/backend:${{ github.workspace }}
+      DOCUMENT_STORAGE_ROOT: ${{ github.workspace }}/.documents-ci
+      BACKEND_PROXY_TARGET: http://127.0.0.1:8000
+      API_INTERNAL_BASE_URL: http://127.0.0.1:8000
+      FLOW_SMOKE_API: http://127.0.0.1:8000
+      FLOW_SMOKE_WEB: http://127.0.0.1:3000
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: backend/requirements.txt
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install dependencies
+        run: |
+          pip install -r backend/requirements.txt
+          npm ci --prefix frontend
+
+      - name: Apply migrations
+        run: python scripts/run_migrations.py
+
+      - name: Build frontend
+        run: npm --prefix frontend run build
+
+      # Both servers are started from the repo root so the Next rewrite target
+      # and the API share one environment. FLOW_SMOKE itself calls django.setup()
+      # to seed taxonomy and provision OPS/ADMIN accounts, so DATABASE_URL must
+      # be present in the step's environment (it is, at job level).
+      - name: Start API and web
+        run: |
+          mkdir -p "$DOCUMENT_STORAGE_ROOT" .ci
+          python backend/manage.py runserver 0.0.0.0:8000 --noreload > .ci/api.log 2>&1 &
+          npm --prefix frontend run start > .ci/web.log 2>&1 &
+
+      # Polls rather than sleeping a fixed amount: a slow runner must not produce
+      # a fake failure, and a fast one must not waste a minute.
+      - name: Wait for API and web
+        run: |
+          for i in $(seq 1 60); do
+            api=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8000/api/v1/taxonomy || true)
+            web=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:3000/ || true)
+            if [ "$api" = "200" ] && [ "$web" = "200" ]; then
+              echo "both services up after ${i}s"; exit 0
+            fi
+            sleep 1
+          done
+          echo "services did not become ready" >&2
+          echo '--- api.log ---' >&2; tail -50 .ci/api.log >&2 || true
+          echo '--- web.log ---' >&2; tail -50 .ci/web.log >&2 || true
+          exit 1
+
+      - name: FLOW_SMOKE
+        run: python scripts/flow_smoke.py
+
+      # A failing smoke run is far easier to diagnose with the server logs
+      # alongside it, so keep them even when the previous step failed.
+      - name: Server logs
+        if: always()
+        run: |
+          echo '--- api.log ---'; tail -100 .ci/api.log || true
+          echo '--- web.log ---'; tail -100 .ci/web.log || true
+
+  # ---------------------------------------------------------------------------
+  # Frontend: types and a real production build.
+  # ---------------------------------------------------------------------------
+  frontend:
+    name: Frontend (tsc + build)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      # `npm ci` (not `install`): the lockfile is the contract, and a CI that
+      # silently resolves a different tree tests something other than what ships.
+      - name: Install dependencies
+        run: npm ci --prefix frontend
+
+      - name: Type check
+        run: npx --prefix frontend tsc --noEmit -p frontend
+
+      - name: Build
+        run: npm --prefix frontend run build
+
+  # ---------------------------------------------------------------------------
+  # Readiness gate. Run three ways: production configuration, CI configuration,
+  # and live reachability. Each asserts a *specific* expected outcome, because a
+  # job that runs a gate and ignores its exit code proves nothing.
+  # ---------------------------------------------------------------------------
+  readiness:
+    name: Readiness check
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: edutrust
+          POSTGRES_PASSWORD: edutrust
+          POSTGRES_DB: edutrust_ci
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U edutrust -d edutrust_ci"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+
+    env:
+      DATABASE_URL: postgresql://edutrust:edutrust@localhost:5432/edutrust_ci
+      PYTHONPATH: ${{ github.workspace }}/backend:${{ github.workspace }}
+      DOCUMENT_STORAGE_ROOT: ${{ github.workspace }}/.documents-ci
+      BACKEND_PROXY_TARGET: http://127.0.0.1:8000
+      API_INTERNAL_BASE_URL: http://127.0.0.1:8000
+      READINESS_API: http://127.0.0.1:8000
+      READINESS_WEB: http://127.0.0.1:3000
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: backend/requirements.txt
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install dependencies
+        run: |
+          pip install -r backend/requirements.txt
+          npm ci --prefix frontend
+
+      - name: Apply migrations
+        run: python scripts/run_migrations.py
+
+      - name: Build frontend
+        run: npm --prefix frontend run build
+
+      # 1/3 — a deployment is not ready while payments are mocked. Asserting the
+      # exact reason matters: a gate that is blocked for an unrelated reason is a
+      # gate that has stopped testing what you think it tests.
+      - name: Production config is blocked, for the mock-payment reason
+        env:
+          APP_ENV: production
+        run: |
+          python scripts/readiness_check.py --config --skip-live \
+            --expect blocked \
+            --block-reason MOCK_PAYMENT_PROVIDER_ENABLED
+
+      # 2/3 — the CI/DEV configuration is *also* blocked today, and correctly so:
+      # mock payments are not environment-gated, because no configuration can
+      # call itself launch-ready while revenue is mocked. This fails the moment
+      # the gate goes quiet, or goes quiet for the wrong reason.
+      - name: CI config is blocked only by the known payment gaps
+        run: |
+          python scripts/readiness_check.py --config --skip-live \
+            --expect blocked \
+            --block-reason MOCK_PAYMENT_PROVIDER_ENABLED \
+            --block-reason REAL_PAYMENT_ENABLED
+
+      - name: Start API and web
+        run: |
+          mkdir -p "$DOCUMENT_STORAGE_ROOT" .ci
+          python backend/manage.py runserver 0.0.0.0:8000 --noreload > .ci/api.log 2>&1 &
+          npm --prefix frontend run start > .ci/web.log 2>&1 &
+          for i in $(seq 1 60); do
+            api=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8000/api/v1/taxonomy || true)
+            web=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:3000/ || true)
+            if [ "$api" = "200" ] && [ "$web" = "200" ]; then exit 0; fi
+            sleep 1
+          done
+          tail -50 .ci/api.log .ci/web.log || true
+          exit 1
+
+      # 3/3 — the live checks are the ones no unit test replaces: the API answers,
+      # the taxonomy is seeded, the web tier reaches the API through its own
+      # proxy, and the landing page server-fetches the real catalogue instead of
+      # its offline fallback. The config blockers asserted above are expected and
+      # are not what decides this step, so only live FAIL lines fail it.
+      - name: Live readiness (API + web reachability)
+        run: |
+          python scripts/readiness_check.py \
+            --api http://127.0.0.1:8000 --web http://127.0.0.1:3000 \
+            > readiness-live.txt 2>&1 || true
+          cat readiness-live.txt
+          if grep -q '^  FAIL' readiness-live.txt; then
+            echo "::error::live readiness checks failed"
+            exit 1
+          fi
+          grep -q 'PASS  same-origin /api proxy works' readiness-live.txt || {
+            echo "::error::the web tier could not reach the API through its own proxy"
+            exit 1; }
+          grep -q 'PASS  landing page server-fetches the live catalogue' readiness-live.txt || {
+            echo "::error::the landing page served its offline fallback instead of the live catalogue"
+            exit 1; }
+          echo "live readiness checks passed"
+
+      - name: Server logs
+        if: always()
+        run: |
+          echo '--- api.log ---'; tail -100 .ci/api.log || true
+          echo '--- web.log ---'; tail -100 .ci/web.log || true

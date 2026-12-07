@@ -20,3 +20,13 @@ coverage/
 # Verification documents (readiness §3.4): uploaded files are user PII and must
 # never be committed. The storage root is configurable via DOCUMENT_STORAGE_ROOT.
 .documents/
+
+# CI artifacts: the workflow uploads test documents, writes server logs and
+# captures readiness output. None of it is source, and the documents are PII
+# stand-ins that must never be committed (.documents-ci is the CI equivalent of
+# .documents above).
+.documents-ci/
+.ci/
+readiness-*.txt
+pytest.log
+readiness-*.txt
