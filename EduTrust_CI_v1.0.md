@@ -104,7 +104,15 @@ It was found by executing the job's `run:` blocks locally against a real
 PostgreSQL rather than by reading the YAML. The `Apply migrations` step now
 follows the ledger check, and the same run is green.
 
-This is the argument for `scripts/simulate_workflow.py` below: a workflow is code,
+A second bug only the runner could find: `test_second_process_records_skipped_when_the_lock_is_held`
+re-parsed `DATABASE_URL` by hand for its second connection, silently dropping the
+password. That passes against a local `trust` cluster and fails against CI's
+password-protected postgres (`fe_sendauth: no password supplied`). It now takes
+its parameters from `settings.DATABASES`, like every other query in the suite.
+Reproduced locally by switching the cluster to `scram-sha-256`.
+
+Neither bug was visible by reading the YAML or by running the suite on a
+developer's machine. This is the argument for `scripts/simulate_workflow.py` below: a workflow is code,
 and code that has never been executed is code that has never been tested.
 
 ---
