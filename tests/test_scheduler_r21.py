@@ -202,12 +202,23 @@ def test_lock_key_is_stable_across_processes():
 def test_second_process_records_skipped_when_the_lock_is_held():
     """A real second database session holds the lock → this runner must skip."""
     import psycopg
-    from urllib.parse import urlparse
+    from django.conf import settings
 
     set_state("cleanup", is_enabled=True, next_run_at=scheduler.timezone.now())
-    parsed = urlparse(os.environ["DATABASE_URL"])
-    other = psycopg.connect(host=parsed.hostname, port=parsed.port, user=parsed.username,
-                            dbname=parsed.path.lstrip("/"), autocommit=True)
+    # Connect from Django's resolved settings, not by re-parsing DATABASE_URL.
+    # Re-parsing silently drops the password, which passes against a local
+    # trust-auth cluster and fails in CI (fe_sendauth: no password supplied).
+    # These are the same parameters every other query in the suite uses.
+    cfg = settings.DATABASES["default"]
+    other = psycopg.connect(
+        host=cfg.get("HOST") or None,
+        port=cfg.get("PORT") or None,
+        user=cfg.get("USER") or None,
+        password=cfg.get("PASSWORD") or None,
+        dbname=cfg.get("NAME"),
+        **({"options": cfg["OPTIONS"]["options"]} if cfg.get("OPTIONS", {}).get("options") else {}),
+        autocommit=True,
+    )
     try:
         held = other.execute("SELECT pg_try_advisory_lock(%s)",
                              [scheduler._lock_key("cleanup")]).fetchone()[0]
