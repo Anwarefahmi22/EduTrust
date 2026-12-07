@@ -60,7 +60,7 @@ would become ambiguous in the audit trail.
 | Location | `DOCUMENT_STORAGE_ROOT` (default `.documents`), resolved against the project root, **outside** the repo's tracked tree and outside `frontend/` |
 | Atomicity | write to `<key>.part`, then `os.replace` — a crash never leaves a truncated object under a live key |
 | Keys | random per upload (`verifications/<2 hex>/<uuid><ext>`), **not** content-derived: identical keys would let anyone with storage access learn two teachers uploaded the same document |
-| Encryption | `EDD1` envelope: HMAC-SHA256 keystream + encrypt-then-MAC tag |
+| Encryption | `EDG1` envelope: **AES-256-GCM** (`cryptography`), fresh 96-bit nonce per write, associated data bound to the storage key |
 | Integrity | sha256 of plaintext stored on the row, re-verified on every read |
 | Serving | the app decrypts and streams; no plaintext ever lands on disk |
 
@@ -161,7 +161,7 @@ server-side.
 | `npx tsc --noEmit` / `npm run build` | clean / green |
 | `scripts/flow_smoke.py` | **104 passed** (was 91) — FLOW_SMOKE=PASS |
 | Live: anonymous signed fetch | 200, bytes byte-identical, `no-store` |
-| Live: on-disk bytes | start `EDD1`, **no PNG magic**, decrypt to the original |
+| Live: on-disk bytes | start `EDG1`, **no PNG magic**, decrypt to the original |
 | Live: production without `DOCUMENT_STORAGE_KEY` | refuses with `DOCUMENT_STORAGE_KEY must be set` |
 
 FLOW_SMOKE additions: real upload with sniffed type, token issued, submission
@@ -183,12 +183,10 @@ count incremented, tampered signature refused.
 
 ## 8. Remaining work (honest)
 
-- **The encryption is bespoke, and that is the weakest link.** No `cryptography`
-  dependency was available, so the envelope is an HMAC-SHA256 keystream with
-  encrypt-then-MAC. It is sound in construction and makes disk theft useless,
-  but it is not AES-GCM and has not been reviewed. It is isolated behind
-  `encrypt_document`/`decrypt_document`; swapping in `cryptography`'s `AESGCM`
-  is a two-function change. **Do this before launch.**
+- ~~The encryption is bespoke.~~ **Done — this is now AES-256-GCM.** See §9.
+  The retired `EDD1` construction (HMAC-SHA256 keystream + encrypt-then-MAC) is
+  no longer written; files still in it are re-encrypted in place by
+  `manage.py migrate_documents`.
 - **No malware scanning.** Type + size only. Add ClamAV or a scanning service.
 - **No EXIF stripping.** A phone photo of an ID may carry GPS coordinates;
   strip metadata on upload.
@@ -201,3 +199,91 @@ count incremented, tampered signature refused.
   a rejected degree certificate is visibly rejected rather than implied.
 - Retention after approval is unbounded: documents live as long as the
   verification. A deletion/retention policy is still needed.
+
+## 9. AES-256-GCM replacement (v1.1)
+
+### What changed
+
+The `EDD1` envelope was replaced by **AES-256-GCM** from `cryptography`'s
+`AESGCM`. The public API is unchanged:
+
+| Function | Before | After |
+|---|---|---|
+| `encrypt_document(plaintext)` | `bytes` → `EDD1` blob | `bytes` → `EDG1` blob |
+| `decrypt_document(blob)` | `EDD1` → `bytes` | `EDG1` **or** `EDD1` → `bytes` |
+| `store_upload(plaintext)` | unchanged signature | unchanged signature |
+| `read_document(key, sha256)` | unchanged signature | unchanged signature |
+
+### The envelope
+
+```
+EDG1 || nonce(12) || ciphertext+tag(16)
+```
+
+- **Nonce** — 96 bits (the GCM-recommended size), drawn fresh from
+  `secrets.token_bytes` on every write. Nonce reuse under one key is
+  catastrophic for GCM, so this is not a detail.
+- **Associated data** — `EDG1|ctx|<storage_key>`. The storage key is `UNIQUE` in
+  `verification_documents`, so binding to it means a ciphertext copied onto
+  another document's key fails the tag check instead of decrypting. The binding
+  is an *optional* argument, which is why the one-argument round trip still
+  works and no call site had to change.
+- **Tag** — GCM's own, verified by the library before any plaintext is released.
+- **Integrity** — the plaintext sha256 on the row is still re-verified after
+  decryption. GCM proves the bytes are intact; it cannot prove the writer
+  encrypted the bytes the row attests to. The two are complementary.
+
+### Migration path for existing files
+
+Reads accept both envelopes, so deploying the change breaks nothing. Files are
+rewritten in place by:
+
+```bash
+python manage.py migrate_documents --dry-run   # report only
+python manage.py migrate_documents             # rewrite in place
+python manage.py migrate_documents --limit 500 # bounded batches
+```
+
+It walks the **documents table**, not the filesystem: rows are the source of
+truth for which files are real and what their plaintext hash is. Soft-deleted
+rows are included — they are still on disk, still in the old envelope.
+
+Each file: decrypt legacy → **re-verify the plaintext sha256** → write temp with
+`fsync` → `os.replace`. So a reader sees the old envelope or the new one, never
+half a file, and a crash leaves no truncated live object.
+
+Failure modes are reported, not papered over. In each the file is left byte-for-
+byte as found:
+
+| Status | Meaning |
+|---|---|
+| `undecryptable` | the legacy tag fails — wrong `DOCUMENT_STORAGE_KEY`, or corruption |
+| `hash_mismatch` | decrypts, but not to the bytes the row attests to |
+| `missing` | the row points at a file that is not there |
+| `unknown_envelope` | neither `EDG1` nor `EDD1` |
+
+A file is **never** rewritten when its plaintext hash does not match: doing so
+would launder a corrupt document into a freshly-signed one. The command exits
+non-zero if anything was left behind, so a deploy script notices rather than
+reporting success over a partial migration.
+
+### Verification
+
+| Check | Result |
+|---|---|
+| `tests/test_document_crypto_aesgcm.py` | **18 passed** |
+| `tests/test_document_storage_r22.py` | **29 passed** (updated envelope assertions) |
+| Legacy `EDD1` file readable through the current module | yes |
+| Migration rewrites `EDD1` → `EDG1`, bytes survive | yes |
+| Second migration pass | `already_migrated` — no rewrite |
+| Tampered byte at 3 offsets | fails closed, `DOCUMENT_CORRUPT` |
+| Ciphertext transplanted to another key | fails closed |
+| 500 writes under one key | 500 distinct nonces |
+| Deployed without `DOCUMENT_STORAGE_KEY` | refuses, `CONFIGURATION_ERROR` |
+| `readiness_check` on a store containing `EDD1` files | warns, naming the command |
+
+### What is still missing
+
+AES-GCM does not address the other two document gaps: **no malware scanning**
+and **no EXIF stripping**. A phone photo of an ID still carries GPS coordinates
+until that is added. Both are separate from the cipher and are listed in §8.

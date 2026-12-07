@@ -192,6 +192,21 @@ def seed_supply() -> dict:
     check(bool(docs) and "storage_key" not in docs[0],
           "the storage key is never exposed to the client")
 
+    # Readiness §3.4: the file on disk must be AES-256-GCM ciphertext, not the
+    # plaintext upload and not the retired EDD1 envelope. This is the one check
+    # that looks at the actual stored bytes end-to-end — a unit test can pass
+    # while a deployment writes plaintext.
+    stored = _inspect_stored_document(out.get("document_id"))
+    if stored is None:
+        check(False, "stored document could not be inspected on disk")
+    else:
+        check(stored["envelope"] == "aes-256-gcm",
+              "stored file uses the AES-256-GCM envelope", stored["envelope"])
+        check(not stored["contains_plaintext"],
+              "stored file does not contain the uploaded bytes in the clear")
+        check(stored["matches_sha256"],
+              "stored file decrypts to the bytes that were uploaded")
+
     # taxonomy — the migration chain ships no seed data, so the smoke run
     # inserts one subject + one level itself (same pattern as the e2e suites).
     ensure_taxonomy()
@@ -229,6 +244,45 @@ def seed_supply() -> dict:
         check(status in (400, 403), "admin registration blocked (public registration is PARENT/TEACHER only)", str(body)[:160])
         out["needs_seeded_admin"] = True
     return out
+
+
+def _inspect_stored_document(document_id) -> dict | None:
+    """Read what actually landed on disk for a document.
+
+    Uses the app's own storage layer (the storage root is on this machine) so
+    the assertion is about real bytes, not about what the API claims.
+    """
+    if not document_id:
+        return None
+    sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "backend"))
+    os.environ.setdefault("DJANGO_SETTINGS_MODULE", "edutrust.settings")
+    import django
+
+    django.setup()
+    from edutrust_api import document_storage  # noqa: PLC0415
+    from edutrust_api.db import fetchone  # noqa: PLC0415
+
+    row = fetchone(
+        "SELECT storage_key, sha256_hash FROM edutrust.verification_documents WHERE id = %s",
+        [document_id],
+    )
+    if not row:
+        return None
+    path = document_storage.storage_root() / row["storage_key"]
+    if not path.is_file():
+        return None
+    blob = path.read_bytes()
+    try:
+        plaintext = document_storage.decrypt_document(blob, row["storage_key"])
+    except Exception:  # noqa: BLE001 - reported as a failed check
+        plaintext = b""
+    import hashlib  # noqa: PLC0415
+
+    return {
+        "envelope": document_storage.envelope_version(blob),
+        "contains_plaintext": PNG_1PX in blob,
+        "matches_sha256": bool(plaintext) and hashlib.sha256(plaintext).hexdigest() == row["sha256_hash"],
+    }
 
 
 def ensure_taxonomy() -> None:

@@ -186,9 +186,11 @@ def test_stored_bytes_are_encrypted_not_plaintext():
     assert raw != PNG, "the file must not be stored in the clear"
     assert not raw.startswith(PNG[:4]), "PNG magic number must not appear on disk"
     assert b"PDF" not in raw
-    assert raw.startswith(b"EDD1"), "encrypted envelope marker"
-    # and it round-trips exactly
-    assert document_storage.decrypt_document(raw) == PNG
+    assert raw.startswith(b"EDG1"), "AES-256-GCM envelope marker"
+    assert document_storage.envelope_version(raw) == "aes-256-gcm"
+    # and it round-trips exactly (the envelope is bound to its storage key)
+    key = doc_row(data["document_id"])["storage_key"]
+    assert document_storage.decrypt_document(raw, key) == PNG
 
 
 def test_tampering_with_a_stored_file_fails_closed():
@@ -198,7 +200,7 @@ def test_tampering_with_a_stored_file_fails_closed():
 
     path = stored_path(doc_row(data["document_id"])["storage_key"])
     blob = bytearray(path.read_bytes())
-    blob[-1] ^= 0xFF  # flip a bit in the MAC
+    blob[-1] ^= 0xFF  # flip a bit in the GCM tag
     path.write_bytes(bytes(blob))
 
     ops, ops_token = ops_session()
@@ -212,8 +214,9 @@ def test_tampering_with_a_stored_file_fails_closed():
 def test_a_different_key_cannot_read_old_files(monkeypatch):
     client, token, _ = teacher_session("r22-key")
     data = upload(client, token).json()["data"]
+    row = doc_row(data["document_id"])
     real = document_storage.decrypt_document(
-        stored_path(doc_row(data["document_id"])["storage_key"]).read_bytes())
+        stored_path(row["storage_key"]).read_bytes(), row["storage_key"])
     assert real == PNG
 
     class OtherKey:
@@ -222,7 +225,7 @@ def test_a_different_key_cannot_read_old_files(monkeypatch):
     monkeypatch.setattr(document_storage.settings, "DOCUMENT_STORAGE_KEY", OtherKey.DOCUMENT_STORAGE_KEY)
     with pytest.raises(Exception):
         document_storage.decrypt_document(
-            stored_path(doc_row(data["document_id"])["storage_key"]).read_bytes())
+            stored_path(row["storage_key"]).read_bytes(), row["storage_key"])
 
 
 def test_storage_keys_are_random_not_content_derived():

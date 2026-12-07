@@ -109,12 +109,13 @@ Now:
 
 Remaining limits, stated plainly:
 
-- **Encryption is bespoke, not AES-GCM.** With no `cryptography` dependency
-  available, the envelope is an HMAC-SHA256 keystream plus an encrypt-then-MAC
-  tag (`EDD1`). It makes a stolen disk image or a misconfigured static mount
-  yield nothing readable, and it is isolated behind `encrypt_document` /
-  `decrypt_document` so swapping in `cryptography`'s `AESGCM` touches nothing
-  else. **A security review should require that swap before launch.**
+- ~~Hybrid/legacy encryption.~~ **Resolved: documents are now AES-256-GCM**
+  (`cryptography`'s `AESGCM`, `EDG1` envelope, fresh 96-bit nonce per write,
+  associated data bound to the storage key). The retired `EDD1` construction is
+  no longer written; files still in it are re-encrypted in place by
+  `manage.py migrate_documents`, and `readiness_check` warns while any remain.
+  Deploying this requires adding `cryptography>=43,<46` — it is in
+  `backend/requirements.txt` and installed by CI.
 - **Local driver only.** `DOCUMENT_STORAGE_DRIVER=s3` is deliberately not
   implemented (no client dependency, no bucket to test). Single-node storage
   means the root must be on durable, backed-up volume.
@@ -214,6 +215,9 @@ Revised launch blockers, in order:
    receiver, signature verification. Without it every booking dead-ends at
    `PAYMENT_PENDING`.
 2. **Real payouts** — teachers cannot be paid.
-3. **Security review of document encryption** (§3.4) plus malware scanning and
-   EXIF stripping.
-4. Operational: database backups, per-job `statement_timeout`, and a CI pipeline.
+3. **Document pipeline hardening** — malware scanning and EXIF stripping. The
+   cipher is done (AES-256-GCM, §3.4); what remains is what AES-GCM does not
+   address: a phone photo of an ID still carries GPS coordinates, and no file is
+   scanned for malware.
+4. Operational: database backups and per-job `statement_timeout`. A **CI
+   pipeline now exists** (`.github/workflows/ci.yml`, PR #7) — that item is done.

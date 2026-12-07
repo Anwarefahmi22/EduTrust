@@ -15,26 +15,28 @@ What this adds
   disk rather than relying on filesystem permissions alone. The key comes from
   `DOCUMENT_STORAGE_KEY`.
 
-  **The cipher is custom, NOT AES-GCM and NOT Fernet.** This project has no
-  `cryptography` dependency, so the envelope is built from hashlib/hmac:
+  **AES-256-GCM** (via `cryptography`'s `AESGCM`), with a per-file random nonce:
 
-      EDD1 || nonce(16) || ciphertext || tag(32)
+      EDG1 || nonce(12) || ciphertext+tag
 
-  where the keystream is HMAC-SHA256(key, nonce || counter) concatenated to the
-  plaintext length and XORed in, and the tag is HMAC-SHA256 over
-  magic||nonce||ciphertext (encrypt-then-MAC). Security properties: confidential
-  against someone who obtains the files but not the key, and tamper-evident —
-  a modified byte anywhere fails closed rather than being served.
+  The header byte string is a *version tag*, not a crypto parameter: it is what
+  lets a reader tell this envelope from the predecessor. The associated data
+  binds the envelope tag to the document's storage key, so a ciphertext cannot be
+  transplanted onto a different document — the tag check fails instead of
+  serving someone else's file. The binding is *optional* in the function
+  signature: `encrypt_document(bytes)` / `decrypt_document(bytes)` still round-trip
+  on their own, which is what keeps this a drop-in replacement.
 
-  Honest limits: this is bespoke crypto and has not been audited. The keystream
-  is deterministic per (key, nonce), so nonce uniqueness — provided by
-  `secrets.token_bytes(16)` per write — is what keeps it safe; there is no
-  additional per-message binding (no associated data). It is a meaningful
-  improvement over plaintext on disk, not a substitute for AES-256-GCM. The
-  whole scheme sits behind `encrypt_document` / `decrypt_document`, so replacing
-  it with `cryptography`'s `AESGCM` is a two-function change. See
-  `EduTrust_Document_Storage_v1.0.md` §8 — a security review should require that
-  swap before launch.
+  This replaced a bespoke HMAC-SHA256-keystream construction (`EDD1`) that had
+  never been audited. `EDD1` files already on disk are still readable and are
+  re-encrypted in place by `migrate_storage_envelopes()` (see
+  `manage.py migrate_documents`), so the swap needs no manual step and no
+  downtime:
+  * no dependence on a self-invented construction for confidentiality;
+  * the tag is GCM's, verified before any plaintext is released;
+  * migrating a file is atomic (write temp, fsync, `os.replace`), and the
+    plaintext sha256 is re-verified before it is rewritten — a file that cannot
+    be decrypted is left alone and reported, never silently replaced.
 * **Integrity** — sha256 of the plaintext is computed on upload and verified at
   every read, so silent corruption or tampering is detected rather than served.
 * **Signed-URL access** — time-limited, single-purpose HMAC tokens bound to a
@@ -69,9 +71,11 @@ import time
 import uuid
 from pathlib import Path
 
+from cryptography.exceptions import InvalidTag
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from django.conf import settings
 
-from .db import execute, fetchone
+from .db import execute, fetchall, fetchone
 from .errors import ApiError
 
 # ---------------------------------------------------------------------------
@@ -95,26 +99,32 @@ def storage_root() -> Path:
 
 
 # ---------------------------------------------------------------------------
-# encryption at rest (custom EDD1 envelope — NOT AES-GCM, see module docstring)
+# encryption at rest (AES-256-GCM)
 # ---------------------------------------------------------------------------
-# Layout:  EDD1 || nonce(16) || ciphertext || tag(32)
+# Layout:  EDG1 || nonce(12) || ciphertext+tag(16)
 #
-# The project deliberately keeps dependencies minimal (no `cryptography` wheel),
-# so this is a small, explicit encrypt-then-MAC construction built on
-# hashlib+hmac — it is NOT AES and NOT Fernet:
-#   * keystream = HMAC-SHA256(key, nonce || counter) for counter = 0,1,2,…
-#     truncated to the plaintext length, XORed over the plaintext;
-#   * tag       = HMAC-SHA256(key, magic || nonce || ciphertext), verified with
-#     hmac.compare_digest before any plaintext is released.
+# AES-256-GCM is an AEAD: confidentiality, integrity and authenticity in one
+# standard construction, with the tag verified by the library before any
+# plaintext is returned. The 96-bit nonce is the GCM-recommended size, drawn
+# fresh from `secrets.token_bytes` for every write, so no nonce is ever reused
+# under a key (reuse would be catastrophic for GCM — it leaks the XOR of
+# plaintexts and breaks the authenticator).
 #
-# What this buys: a stolen disk image or a misconfigured static mount yields no
-# readable document, and any flipped byte fails closed. What it does not buy:
-# an audited, standard AEAD. Safety rests on nonce uniqueness (one fresh
-# `secrets.token_bytes(16)` per write) and there is no associated-data binding.
-# AES-256-GCM is what a security review should require before launch; the scheme
-# is isolated behind encrypt_document/decrypt_document so swapping in
-# `cryptography`'s AESGCM touches nothing else.
-_ENVELOPE_MAGIC = b"EDD1"
+# Associated data binds the file to its identity: the envelope tag plus the
+# document's storage key (UNIQUE in the table). Without it, ciphertext from
+# document A could be copied over document B's storage key and B would decrypt to
+# A's document. With it, the tag check fails.
+#
+# The binding is passed in, not derived, because the storage key is chosen by the
+# caller at write time. Both encrypt_document and decrypt_document accept it as
+# an optional argument, so the one-argument round trip still works — that is what
+# makes this a drop-in replacement for the retired construction rather than a
+# change rippling through every call site.
+_ENVELOPE_V1 = b"EDG1"          # current: AES-256-GCM
+_ENVELOPE_LEGACY = b"EDD1"      # retired: bespoke HMAC-keystream, read-only
+_NONCE_BYTES = 12
+_LEGACY_NONCE_BYTES = 16
+_LEGACY_TAG_BYTES = 32
 
 
 def _master_key() -> bytes:
@@ -129,10 +139,55 @@ def _master_key() -> bytes:
         # DEV: derive a stable key from the (dev-only) SECRET_KEY so local
         # restarts can still read previously uploaded documents.
         raw = "dev-document-key:" + settings.SECRET_KEY
+    # SHA-256 of the configured secret gives a fixed 32-byte AES-256 key for any
+    # input length, and keeps the config value out of the cipher directly.
     return hashlib.sha256(raw.encode("utf-8")).digest()
 
 
-def _keystream(key: bytes, nonce: bytes, length: int) -> bytes:
+def _aad(context: str | None) -> bytes:
+    """Associated data binding an envelope to a document identity.
+
+    `context` is the document's storage key. It is empty when the caller does not
+    supply one, which is the plain one-argument round trip.
+    """
+    return _ENVELOPE_V1 + b"|ctx|" + (context or "").encode("utf-8", "surrogatepass")
+
+
+def encrypt_document(plaintext: bytes, context: str | None = None) -> bytes:
+    key = _master_key()
+    nonce = secrets.token_bytes(_NONCE_BYTES)
+    blob = AESGCM(key).encrypt(nonce, plaintext, _aad(context))
+    return _ENVELOPE_V1 + nonce + blob
+
+
+def decrypt_document(blob: bytes, context: str | None = None) -> bytes:
+    """Decrypt either envelope. New files are always written as EDG1/AES-GCM.
+
+    Accepting the legacy format here is what makes the migration a background
+    operation rather than a flag day: a file is readable before and after it is
+    rewritten. The legacy envelope had no associated data, so `context` is
+    ignored for it.
+    """
+    if blob.startswith(_ENVELOPE_V1):
+        return _decrypt_gcm(blob, context)
+    if blob.startswith(_ENVELOPE_LEGACY):
+        return _decrypt_legacy(blob)
+    raise ApiError("DOCUMENT_CORRUPT", "Stored document envelope is invalid.", 500)
+
+
+def _decrypt_gcm(blob: bytes, context: str | None) -> bytes:
+    if len(blob) < len(_ENVELOPE_V1) + _NONCE_BYTES + 16:
+        raise ApiError("DOCUMENT_CORRUPT", "Stored document envelope is truncated.", 500)
+    body = blob[len(_ENVELOPE_V1):]
+    nonce, sealed = body[:_NONCE_BYTES], body[_NONCE_BYTES:]
+    try:
+        return AESGCM(_master_key()).decrypt(nonce, sealed, _aad(context))
+    except InvalidTag:
+        # tampering, a wrong binding context, or a rotated DOCUMENT_STORAGE_KEY
+        raise ApiError("DOCUMENT_CORRUPT", "Stored document failed its integrity check.", 500)
+
+
+def _legacy_keystream(key: bytes, nonce: bytes, length: int) -> bytes:
     out = bytearray()
     counter = 0
     while len(out) < length:
@@ -141,25 +196,28 @@ def _keystream(key: bytes, nonce: bytes, length: int) -> bytes:
     return bytes(out[:length])
 
 
-def encrypt_document(plaintext: bytes) -> bytes:
-    key = _master_key()
-    nonce = secrets.token_bytes(16)
-    ciphertext = bytes(a ^ b for a, b in zip(plaintext, _keystream(key, nonce, len(plaintext))))
-    tag = hmac.new(key, _ENVELOPE_MAGIC + nonce + ciphertext, hashlib.sha256).digest()
-    return _ENVELOPE_MAGIC + nonce + ciphertext + tag
-
-
-def decrypt_document(blob: bytes) -> bytes:
-    if not blob.startswith(_ENVELOPE_MAGIC) or len(blob) < len(_ENVELOPE_MAGIC) + 16 + 32:
+def _decrypt_legacy(blob: bytes) -> bytes:
+    """Read a retired EDD1 file. Kept only so migration needs no downtime."""
+    if len(blob) < len(_ENVELOPE_LEGACY) + _LEGACY_NONCE_BYTES + _LEGACY_TAG_BYTES:
         raise ApiError("DOCUMENT_CORRUPT", "Stored document envelope is invalid.", 500)
     key = _master_key()
-    body = blob[len(_ENVELOPE_MAGIC):]
-    nonce, ciphertext, tag = body[:16], body[16:-32], body[-32:]
-    expected = hmac.new(key, _ENVELOPE_MAGIC + nonce + ciphertext, hashlib.sha256).digest()
+    body = blob[len(_ENVELOPE_LEGACY):]
+    nonce = body[:_LEGACY_NONCE_BYTES]
+    ciphertext = body[_LEGACY_NONCE_BYTES:-_LEGACY_TAG_BYTES]
+    tag = body[-_LEGACY_TAG_BYTES:]
+    expected = hmac.new(key, _ENVELOPE_LEGACY + nonce + ciphertext, hashlib.sha256).digest()
     if not hmac.compare_digest(tag, expected):
-        # tampering OR a rotated DOCUMENT_STORAGE_KEY; both must fail closed
         raise ApiError("DOCUMENT_CORRUPT", "Stored document failed its integrity check.", 500)
-    return bytes(a ^ b for a, b in zip(ciphertext, _keystream(key, nonce, len(ciphertext))))
+    return bytes(a ^ b for a, b in zip(ciphertext, _legacy_keystream(key, nonce, len(ciphertext))))
+
+
+def envelope_version(blob: bytes) -> str:
+    """Which envelope a stored file uses: 'aes-256-gcm', 'legacy-edd1' or 'unknown'."""
+    if blob.startswith(_ENVELOPE_V1):
+        return "aes-256-gcm"
+    if blob.startswith(_ENVELOPE_LEGACY):
+        return "legacy-edd1"
+    return "unknown"
 
 
 # ---------------------------------------------------------------------------
@@ -207,7 +265,9 @@ def store_upload(plaintext: bytes) -> tuple[str, str, int]:
     target = storage_root() / key
     target.parent.mkdir(parents=True, exist_ok=True)
     tmp = target.with_suffix(target.suffix + ".part")
-    tmp.write_bytes(encrypt_document(plaintext))
+    # bind the envelope to this document's storage key, so a ciphertext copied
+    # onto another key fails the tag check instead of decrypting
+    tmp.write_bytes(encrypt_document(plaintext, key))
     os.replace(tmp, target)  # atomic: no partial object under a live key
     return key, digest, len(plaintext)
 
@@ -216,7 +276,10 @@ def read_document(storage_key: str, expected_sha256: str | None) -> bytes:
     path = storage_root() / storage_key
     if not path.is_file():
         raise ApiError("DOCUMENT_MISSING", "The stored document is no longer available.", 410)
-    plaintext = decrypt_document(path.read_bytes())
+    plaintext = decrypt_document(path.read_bytes(), storage_key)
+    # GCM proves the bytes are intact and are the ones written for THIS key; it
+    # cannot prove the writer encrypted the bytes the row says it did. The
+    # recorded hash closes that gap.
     if expected_sha256:
         if hashlib.sha256(plaintext).hexdigest() != expected_sha256:
             raise ApiError("DOCUMENT_CORRUPT", "Stored document does not match its recorded hash.", 500)
@@ -229,6 +292,104 @@ def delete_document_file(storage_key: str) -> None:
         (storage_root() / storage_key).unlink(missing_ok=True)
     except OSError:
         pass
+
+
+# ---------------------------------------------------------------------------
+# envelope migration (EDD1 → AES-256-GCM)
+# ---------------------------------------------------------------------------
+def _write_atomically(target: Path, blob: bytes) -> None:
+    """Write + fsync + rename, so a crash never leaves a truncated live file."""
+    tmp = target.with_suffix(target.suffix + ".part")
+    with open(tmp, "wb") as handle:
+        handle.write(blob)
+        handle.flush()
+        os.fsync(handle.fileno())
+    os.replace(tmp, target)
+
+
+def migrate_legacy_document(storage_key: str, expected_sha256: str | None) -> dict:
+    """Re-encrypt one stored file from the legacy envelope to AES-256-GCM.
+
+    Returns a small report rather than raising: a migration pass over thousands
+    of files must not stop at the first undecryptable one. The caller decides
+    what a failure means; this function is explicit about which happened.
+
+    Safety properties, in the order they matter:
+      1. the legacy file is decrypted and its plaintext hash re-verified against
+         the hash recorded at upload — a file that fails here is NOT rewritten,
+         because rewriting it would launder a corrupt document into a
+         freshly-signed one;
+      2. the replacement is written to a temp file and fsynced before the
+         rename, so the live file is either the old envelope or the new one;
+      3. the rename is atomic, so a reader never sees a half-written file.
+    """
+    path = storage_root() / storage_key
+    if not path.is_file():
+        return {"status": "missing", "storage_key": storage_key}
+
+    blob = path.read_bytes()
+    version = envelope_version(blob)
+    if version == "aes-256-gcm":
+        return {"status": "already_migrated", "storage_key": storage_key}
+    if version != "legacy-edd1":
+        return {"status": "unknown_envelope", "storage_key": storage_key}
+
+    try:
+        plaintext = _decrypt_legacy(blob)
+    except ApiError:
+        # wrong key, or the file is corrupt. Do not touch it.
+        return {"status": "undecryptable", "storage_key": storage_key}
+
+    if expected_sha256 and hashlib.sha256(plaintext).hexdigest() != expected_sha256:
+        return {"status": "hash_mismatch", "storage_key": storage_key}
+
+    _write_atomically(path, encrypt_document(plaintext, storage_key))
+    return {"status": "migrated", "storage_key": storage_key,
+            "bytes_before": len(blob), "bytes_after": (storage_root() / storage_key).stat().st_size}
+
+
+def migrate_storage_envelopes(dry_run: bool = False, limit: int | None = None) -> dict:
+    """Re-encrypt every legacy file recorded in the documents table.
+
+    Walks the DB rather than the filesystem: rows are the source of truth for
+    which files are real and what their plaintext hash is, and a stray file with
+    no row is not something to rewrite. Soft-deleted rows are included — they are
+    still on disk and still encrypted with the retired construction.
+    """
+    rows = fetchall(
+        """
+        SELECT storage_key, sha256_hash
+        FROM edutrust.verification_documents
+        WHERE storage_key IS NOT NULL
+        ORDER BY created_at
+        """
+    )
+    if limit:
+        rows = rows[:limit]
+
+    summary = {"total": len(rows), "migrated": 0, "already_migrated": 0,
+               "missing": 0, "undecryptable": 0, "hash_mismatch": 0,
+               "unknown_envelope": 0, "dry_run": dry_run, "failures": []}
+    for row in rows:
+        if dry_run:
+            path = storage_root() / row["storage_key"]
+            status = "missing" if not path.is_file() else (
+                "already_migrated" if envelope_version(path.read_bytes()) == "aes-256-gcm"
+                else "would_migrate")
+            if status == "would_migrate":
+                summary["migrated"] += 1
+            else:
+                summary[status if status in summary else "missing"] += 1
+            continue
+        result = migrate_legacy_document(row["storage_key"], row["sha256_hash"])
+        status = result["status"]
+        if status in summary:
+            summary[status] += 1
+        else:
+            summary["failures"].append(result)
+        if status in ("undecryptable", "hash_mismatch", "unknown_envelope", "missing"):
+            summary["failures"].append(result)
+    return summary
 
 
 # ---------------------------------------------------------------------------

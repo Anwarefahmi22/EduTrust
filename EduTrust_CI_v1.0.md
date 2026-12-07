@@ -180,8 +180,9 @@ The launch blockers are unchanged and are all visible in the readiness output:
 1. **Mock payments** — `REAL_PAYMENT_ENABLED=false`; `/mock/*` confirms payments
    with no provider. No real revenue.
 2. **Payouts** — not wired to a provider.
-3. **Bespoke document crypto** — EDD1 is custom and unaudited. ID documents need
-   AES-GCM plus malware scanning and EXIF stripping.
+3. **Document pipeline** — the cipher is now AES-256-GCM (the bespoke EDD1
+   construction is retired and its files are migrated), but ID documents still
+   need **malware scanning** and **EXIF stripping**.
 4. Operational: database backups, per-job `statement_timeout`, a retention sweep
    for `job_runs`.
 

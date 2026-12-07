@@ -230,6 +230,24 @@ def check_document_storage(deployed: bool) -> None:
     ok(f"document links expire after {getattr(settings, 'DOCUMENT_URL_TTL_SECONDS', '?')}s; "
        f"max upload {getattr(settings, 'DOCUMENT_MAX_BYTES', 0) // (1024 * 1024)} MB")
 
+    # Files written before the AES-256-GCM swap are still readable, so nothing
+    # breaks — but they are still encrypted with the retired construction, and
+    # leaving them there is the thing the swap exists to stop. This is a warning
+    # rather than a blocker because the fix is a command, not a deploy.
+    try:
+        from edutrust_api import document_storage
+
+        summary = document_storage.migrate_storage_envelopes(dry_run=True)
+    except Exception as exc:  # noqa: BLE001 - diagnostics tool
+        warn(f"could not inspect stored document envelopes: {exc}")
+        return
+    legacy = summary["migrated"]  # in a dry run this counts "would migrate"
+    if legacy:
+        (warn)(f"{legacy} stored document(s) still use the retired EDD1 envelope — "
+               f"run `manage.py migrate_documents`")
+    else:
+        ok("every stored document uses AES-256-GCM")
+
 
 # ---------------------------------------------------------------------------
 # 2. live instance
