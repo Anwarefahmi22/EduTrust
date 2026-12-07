@@ -98,7 +98,25 @@ jobs:
       - name: pytest
         env:
           PYTEST_DISABLE_PLUGIN_AUTOLOAD: "1"
-        run: python -m pytest -q tests
+        run: |
+          set +e
+          python -m pytest -q tests 2>&1 | tee pytest.log
+          code=${PIPESTATUS[0]}
+          set -e
+          if [ "$code" -ne 0 ]; then
+            # Surface the failure summary as a check annotation. The full log is
+            # only visible to someone with repository access; an annotation is
+            # visible wherever the check is shown, which is what makes a red X
+            # diagnosable.
+            echo "::error::pytest exited $code — summary follows"
+            grep -E '^(FAILED|ERROR)' pytest.log | head -25 | while read -r line; do
+              echo "::error::$line"
+            done
+            tail -30 pytest.log | while read -r line; do
+              echo "::error::log | $line"
+            done
+          fi
+          exit "$code"
 
   # ---------------------------------------------------------------------------
   # FLOW_SMOKE: the real user flows against a running API and web server.

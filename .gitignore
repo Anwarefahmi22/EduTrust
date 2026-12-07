@@ -28,3 +28,5 @@ coverage/
 .documents-ci/
 .ci/
 readiness-*.txt
+pytest.log
+readiness-*.txt
