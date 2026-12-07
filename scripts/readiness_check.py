@@ -305,6 +305,25 @@ def main() -> int:
     parser.add_argument("--web", default=os.getenv("READINESS_WEB", "http://localhost:3000"))
     parser.add_argument("--config", action="store_true", help="also evaluate runtime settings in-process")
     parser.add_argument("--skip-live", action="store_true", help="configuration checks only")
+    parser.add_argument(
+        "--expect",
+        choices=["ready", "warnings", "not-blocked", "blocked"],
+        help=(
+            "assert the outcome instead of just reporting it. CI uses this so a "
+            "step means something specific: a job that runs a gate and ignores "
+            "its exit code proves nothing. 'not-blocked' accepts READY or "
+            "READY_WITH_WARNINGS."
+        ),
+    )
+    parser.add_argument(
+        "--block-reason",
+        action="append",
+        default=[],
+        metavar="TEXT",
+        help="with --expect blocked: require every listed reason to appear in the "
+             "blocker list, so a run cannot pass by being blocked for an unrelated "
+             "reason. Repeatable.",
+    )
     args = parser.parse_args()
 
     print("EduTrust readiness check")
@@ -319,14 +338,33 @@ def main() -> int:
         print("READINESS=BLOCKED")
         for b in BLOCK:
             print(f"  - {b}")
-        return 1
-    if WARN:
+        outcome, code = "blocked", 1
+    elif WARN:
         print("READINESS=READY_WITH_WARNINGS")
         for w in WARN:
             print(f"  - {w}")
-        return 2
-    print("READINESS=READY")
-    return 0
+        outcome, code = "warnings", 2
+    else:
+        print("READINESS=READY")
+        outcome, code = "ready", 0
+
+    if args.expect:
+        accepted = {
+            "ready": {"ready"},
+            "warnings": {"warnings"},
+            "not-blocked": {"ready", "warnings"},
+            "blocked": {"blocked"},
+        }[args.expect]
+        if outcome not in accepted:
+            print(f"\nEXPECTATION_FAILED — expected {args.expect}, got {outcome}")
+            return 1
+        missing = [r for r in args.block_reason if not any(r in b for b in BLOCK)]
+        if missing:
+            print(f"\nEXPECTATION_FAILED — blocked, but not for: {', '.join(missing)}")
+            return 1
+        print(f"EXPECTATION_MET — {args.expect}")
+        return 0
+    return code
 
 
 if __name__ == "__main__":
